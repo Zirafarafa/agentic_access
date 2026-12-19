@@ -1,5 +1,5 @@
-# agentic.access Ansible Collection
+# zirafarafa.access Ansible Collection
 
-Provides the `agentic.access.agent_access` role for read-only Bubblewrap SSH confinement and optional `mpa` elevated command dispatch.
+Provides the `zirafarafa.access.agent_access` role for read-only Bubblewrap SSH confinement and optional `mpa` elevated command dispatch.
 
 See [roles/agent_access/README.md](roles/agent_access/README.md) for role architecture and variables, and [../README.md](../README.md) for standalone usage.
