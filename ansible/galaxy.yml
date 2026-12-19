@@ -1,0 +1,13 @@
+namespace: agentic
+name: access
+version: 0.1.0
+readme: README.md
+authors:
+  - Chris Picton
+description: Read-only Bubblewrap SSH confinement and optional single-use elevated command dispatch
+license:
+  - MIT
+dependencies:
+  ansible.posix: ">=1.5.0"
+build_ignore:
+  - "*.tar.gz"

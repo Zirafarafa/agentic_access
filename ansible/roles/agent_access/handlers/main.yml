@@ -1,0 +1,14 @@
+---
+- name: agent_access | Restart sshd
+  ansible.builtin.service:
+    name: "{{ agent_access_sshd_service }}"
+    state: restarted
+  tags:
+    - agent_access
+    - sshd
+
+- name: agent_access | Reload bwrap AppArmor profile
+  ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/bwrap
+  changed_when: true
+  tags:
+    - agent_access

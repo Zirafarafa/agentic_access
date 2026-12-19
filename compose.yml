@@ -1,0 +1,14 @@
+services:
+  mpa:
+    build: ./broker
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - mpa_data:/data
+    restart: unless-stopped
+
+volumes:
+  mpa_data:

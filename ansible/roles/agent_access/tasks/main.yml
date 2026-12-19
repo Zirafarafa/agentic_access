@@ -1,0 +1,135 @@
+---
+- name: Load OS-specific variables
+  ansible.builtin.include_vars: "{{ lookup('first_found', params) }}"
+  vars:
+    params:
+      files:
+        - "os-{{ ansible_facts['distribution'] | default('default') }}.yml"
+        - "os-{{ ansible_facts['os_family'] | default('default') }}.yml"
+        - "os-default.yml"
+      paths:
+        - "vars"
+
+- name: Install bubblewrap
+  ansible.builtin.package:
+    name: "{{ agent_access_bubblewrap_package }}"
+    state: present
+
+- name: Check if AppArmor restricts unprivileged user namespaces
+  ansible.builtin.command: sysctl -n kernel.apparmor_restrict_unprivileged_userns
+  register: agent_access_apparmor_userns
+  changed_when: false
+  failed_when: false
+
+- name: Allow bubblewrap user namespaces in AppArmor
+  ansible.builtin.copy:
+    dest: /etc/apparmor.d/bwrap
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      abi <abi/4.0>,
+      include <tunables/global>
+
+      profile bwrap /usr/bin/bwrap flags=(unconfined) {
+        userns,
+
+        # Site-specific additions and overrides. See local/README for details.
+        include if exists <local/bwrap>
+      }
+  when: agent_access_apparmor_userns.rc == 0 and agent_access_apparmor_userns.stdout | trim == '1'
+  notify: agent_access | Reload bwrap AppArmor profile
+
+- name: Create agent user
+  ansible.builtin.user:
+    name: "{{ agent_access_user }}"
+    shell: /bin/bash
+    create_home: true
+    state: present
+
+- name: Ensure agent home directory permissions
+  ansible.builtin.file:
+    path: "/home/{{ agent_access_user }}"
+    owner: "{{ agent_access_user }}"
+    group: "{{ agent_access_user }}"
+    mode: "0750"
+    state: directory
+
+- name: Ensure agent workspace directory exists
+  ansible.builtin.file:
+    path: "{{ agent_access_workspace }}"
+    owner: "{{ agent_access_user }}"
+    group: "{{ agent_access_user }}"
+    mode: "0755"
+    state: directory
+
+- name: Deploy authorized key for agent
+  ansible.posix.authorized_key:
+    user: "{{ agent_access_user }}"
+    path: "/home/{{ agent_access_user }}/.ssh/authorized_keys"
+    state: present
+    key: "{{ agent_access_ssh_key }}"
+
+- name: Deploy agent-wrapper script
+  ansible.builtin.template:
+    src: agent-wrapper.j2
+    dest: /usr/local/bin/agent-wrapper
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure sshd_config.d directory exists
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d
+    owner: root
+    group: root
+    mode: "0755"
+    state: directory
+
+- name: Ensure sshd_config includes sshd_config.d drop-ins
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    line: 'Include /etc/ssh/sshd_config.d/*.conf'
+    insertbefore: BOF
+    state: present
+  notify: agent_access | Restart sshd
+
+- name: Deploy sshd drop-in configuration
+  ansible.builtin.template:
+    src: 50-agent.conf.j2
+    dest: /etc/ssh/sshd_config.d/50-agent.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: agent_access | Restart sshd
+
+- name: Deploy elevated execution helper script
+  ansible.builtin.template:
+    src: exec-elevated-command.py.j2
+    dest: /usr/local/sbin/exec-elevated-command
+    owner: root
+    group: root
+    mode: "0755"
+  when: agent_access_mpa_enabled | bool
+
+- name: Remove elevated execution helper script when disabled
+  ansible.builtin.file:
+    path: /usr/local/sbin/exec-elevated-command
+    state: absent
+  when: not (agent_access_mpa_enabled | bool)
+
+- name: Configure sudoers for allowed dispatcher commands
+  ansible.builtin.template:
+    src: sudoers-agent.j2
+    dest: /etc/sudoers.d/agent
+    owner: root
+    group: root
+    mode: "0440"
+    validate: "/usr/sbin/visudo -cf %s"
+  when: _agent_elevated_rules | length > 0
+
+- name: Remove sudoers rules when no commands are permitted
+  ansible.builtin.file:
+    path: /etc/sudoers.d/agent
+    state: absent
+  when: _agent_elevated_rules | length == 0

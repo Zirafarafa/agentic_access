@@ -1,0 +1,49 @@
+#!/bin/bash
+# Managed by Ansible - role: agent_access
+set -euo pipefail
+
+{% if _agent_elevated_rules | length > 0 %}
+# Elevated Command Dispatcher
+ALLOWED_SUDO_PATTERNS=(
+{% for item in _agent_elevated_rules %}
+    '^sudo {{ item.cmd | regex_escape }}{{ (" " + item.args) if (item.args | default("")) else "" }}$'
+{% endfor %}
+)
+set -f
+for _pat in "${ALLOWED_SUDO_PATTERNS[@]}"; do
+    if [[ "${SSH_ORIGINAL_COMMAND:-}" =~ $_pat ]]; then
+        exec sudo -n ${SSH_ORIGINAL_COMMAND#sudo }
+    fi
+done
+set +f
+{% endif %}
+
+# Bubblewrap Sandboxed Execution
+if ! command -v bwrap >/dev/null 2>&1; then
+    echo "Error: bubblewrap (bwrap) is not installed on this host." >&2
+    exit 1
+fi
+
+AGENT_HOME="/home/{{ agent_access_user }}"
+AGENT_WORKSPACE="{{ agent_access_workspace }}"
+
+if [ ! -d "$AGENT_WORKSPACE" ]; then
+    mkdir -p "$AGENT_WORKSPACE" 2>/dev/null || true
+fi
+
+BWRAP_ARGS=(
+    --ro-bind / /
+    --dev /dev
+    --proc /proc
+    --tmpfs /tmp
+    --tmpfs "$AGENT_HOME"
+    --bind "$AGENT_WORKSPACE" "$AGENT_WORKSPACE"
+    --chdir "$AGENT_WORKSPACE"
+    --die-with-parent
+)
+
+if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
+    exec bwrap "${BWRAP_ARGS[@]}" /bin/bash -c "$SSH_ORIGINAL_COMMAND"
+else
+    exec bwrap "${BWRAP_ARGS[@]}" /bin/bash -l
+fi
