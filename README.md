@@ -8,7 +8,7 @@ Read-only SSH host confinement for AI agents via Bubblewrap (`bwrap`), paired wi
 | :--- | :--- |
 | `broker/` | Flask + Gunicorn approval broker (`app.py`, `Dockerfile`, `tests/`) |
 | `compose.yml`, `.env.example` | Standalone Docker Compose stack using SQLite WAL at `/data/approvals.db` |
-| `ansible/` | `zirafarafa.access` Ansible Collection containing the `agent_access` role |
+| `ansible/` | `zirafarafa.agentic` Ansible Collection containing the `agent_access` role |
 | `scripts/` | Standalone single-host provisioning scripts (`grant-agent-access.sh`, `grant-agent-root-access.sh`) |
 | `examples/scripts/` | Sample root-owned `/usr/local/sbin/agent/*` wrapper scripts |
 | `skills/` | Agent skills (`agentic_ssh`, `agentic_mpa`) |
@@ -30,7 +30,7 @@ collections:
     version: main
 ```
 
-Install dependencies and reference `zirafarafa.access.agent_access` in your playbook:
+Install dependencies and reference `zirafarafa.agentic.agent_access` in your playbook:
 
 ```bash
 ansible-galaxy collection install -r requirements.yml
@@ -40,7 +40,7 @@ ansible-galaxy collection install -r requirements.yml
 - hosts: all
   become: true
   roles:
-    - role: zirafarafa.access.agent_access
+    - role: zirafarafa.agentic.agent_access
       vars:
         agent_access_ssh_key: "{{ lookup('file', '~/.ssh/agent.pub') }}"
 ```
