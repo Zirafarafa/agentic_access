@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Consume a single-use elevated execution token, run argv, and report completion."""
+
+import http.client
+import json
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BROKER_URL = {{ agent_access_mpa_url | tojson }}
+TIMEOUT_SECONDS = 10
+COMPLETE_TIMEOUT_SECONDS = 5
+TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,64}")
+CLEAN_ENV = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG": "C.UTF-8",
+    "HOME": "/root",
+}
+
+
+def _post_json(url: str, payload: dict[str, object], timeout: float) -> bytes:
+    """POST JSON payload to an HTTP(S) endpoint and return response bytes."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("invalid broker URL")
+
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def consume_token(broker_url: str, token: str, host: str, timeout: float) -> list[str]:
+    """Redeem token for host at broker_url and return validated argv."""
+    endpoint = f"{broker_url.rstrip('/')}/v1/consume"
+    raw_body = _post_json(endpoint, {"token": token, "host": host}, timeout)
+
+    data = json.loads(raw_body.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("response body must be a JSON object")
+
+    argv = data.get("argv")
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(arg, str) for arg in argv)
+        or not argv[0]
+    ):
+        raise ValueError("response 'argv' must be a non-empty list of strings")
+    return argv
+
+
+def report_completion(
+    broker_url: str,
+    token: str,
+    host: str,
+    exit_code: int,
+    duration_ms: int,
+    timeout: float,
+) -> None:
+    """Report command exit status and duration to broker_url (best-effort)."""
+    endpoint = f"{broker_url.rstrip('/')}/v1/complete"
+    try:
+        _post_json(
+            endpoint,
+            {"token": token, "host": host, "exit_code": exit_code, "duration_ms": duration_ms},
+            timeout,
+        )
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        print(f"warning: completion report failed: broker returned HTTP {code}", file=sys.stderr)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        print(f"warning: completion report failed: {exc}", file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Validate CLI token, consume from broker, run command, and report completion."""
+    args = sys.argv if argv is None else argv
+    if len(args) != 2 or not TOKEN_RE.fullmatch(args[1]):
+        print("error: invalid or missing token", file=sys.stderr)
+        return 1
+
+    token = args[1]
+    host = socket.gethostname().split(".")[0]
+    if not host:
+        print("error: empty local hostname", file=sys.stderr)
+        return 1
+
+    try:
+        cmd_argv = consume_token(BROKER_URL, token, host, TIMEOUT_SECONDS)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        print(f"error: broker returned HTTP {code}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        print(f"error: token consumption failed: {exc}", file=sys.stderr)
+        return 1
+
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(cmd_argv, env=dict(CLEAN_ENV), check=False)
+        exit_code = proc.returncode if proc.returncode >= 0 else 128 + (-proc.returncode)
+    except (OSError, ValueError) as exc:
+        print(f"error: exec failed: {exc}", file=sys.stderr)
+        exit_code = 1
+
+    duration_ms = max(0, int((time.monotonic() - start) * 1000))
+    report_completion(BROKER_URL, token, host, exit_code, duration_ms, COMPLETE_TIMEOUT_SECONDS)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

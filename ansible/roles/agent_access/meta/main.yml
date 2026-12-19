@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  role_name: agent_access
+  description: Restricted read-only SSH access via Bubblewrap with optional elevated command dispatch
+  license: MIT
+  min_ansible_version: "2.15"
+
+dependencies: []
+
+collections:
+  - ansible.posix

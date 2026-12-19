@@ -1,0 +1,10 @@
+---
+_agent_elevated_rules: >-
+  {{
+    (agent_access_elevated_commands | default([]))
+    + (
+        [{'cmd': '/usr/local/sbin/exec-elevated-command', 'args': '[A-Za-z0-9_-]{32,64}'}]
+        if (agent_access_mpa_enabled | default(false) | bool)
+        else []
+      )
+  }}

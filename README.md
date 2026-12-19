@@ -1,1 +1,120 @@
-TODO
+# agentic_access
+
+Read-only SSH host confinement for AI agents via Bubblewrap (`bwrap`), paired with an optional single-use elevated command approval broker (`mpa`), onboarding scripts, and agent skills.
+
+## Repository Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| `broker/` | Flask + Gunicorn approval broker (`app.py`, `Dockerfile`, `tests/`) |
+| `compose.yml`, `.env.example` | Standalone Docker Compose stack using SQLite WAL at `/data/approvals.db` |
+| `ansible/` | `zirafarafa.agentic` Ansible Collection containing the `agent_access` role |
+| `scripts/` | Standalone single-host provisioning scripts (`grant-agent-access.sh`, `grant-agent-root-access.sh`) |
+| `examples/scripts/` | Sample root-owned `/usr/local/sbin/agent/*` wrapper scripts |
+| `skills/` | Agent skills (`agentic_ssh`, `agentic_mpa`) |
+
+---
+
+## 1. Host SSH Sandboxing (`ansible/` and `scripts/`)
+
+The `agent_access` role creates a restricted `agent` user whose SSH sessions are forced into a read-only Bubblewrap sandbox with `PR_SET_NO_NEW_PRIVS`, ephemeral `~/.ssh` isolation, and optional allowlisted `sudo` command dispatch outside the sandbox.
+
+### As an Ansible Collection
+
+Add the collection subdirectory (`#/ansible`) to `requirements.yml` / `galaxy-requirements.yml`:
+
+```yaml
+collections:
+  - name: https://github.com/<owner>/agentic_access.git#/ansible
+    type: git
+    version: main
+```
+
+Install dependencies and reference `zirafarafa.agentic.agent_access` in your playbook:
+
+```bash
+ansible-galaxy collection install -r requirements.yml
+```
+
+```yaml
+- hosts: all
+  become: true
+  roles:
+    - role: zirafarafa.agentic.agent_access
+      vars:
+        agent_access_ssh_key: "{{ lookup('file', '~/.ssh/agent.pub') }}"
+```
+
+See [ansible/roles/agent_access/README.md](ansible/roles/agent_access/README.md) for the full variable reference and Bubblewrap architecture.
+
+### Standalone Onboarding Scripts
+
+After installing the `ansible.posix` collection (`ansible-galaxy collection install ansible.posix`), apply `agent_access` to a single host without an inventory:
+
+```bash
+./scripts/grant-agent-access.sh 192.0.2.10 --ssh-key ~/.ssh/agent.pub -u admin -K
+```
+
+For trusted lab/test hosts that need unrestricted `agent` `NOPASSWD: ALL` access instead of `bwrap` confinement:
+
+```bash
+./scripts/grant-agent-root-access.sh --ssh-key ~/.ssh/agent.pub admin@192.0.2.10
+```
+
+### Sample Wrapper Scripts (`examples/scripts/`)
+
+To expose read-only inspection or token-authenticated CLIs without giving the sandboxed `agent` user direct access to Docker sockets or credentials, install root-owned (`0755`) wrappers under `/usr/local/sbin/agent/` and allow them via `agent_access_elevated_commands`:
+
+```yaml
+agent_access_elevated_commands:
+  - cmd: /usr/local/sbin/agent/docker-ro
+    args: "[A-Za-z0-9_.:/@= -]+"
+```
+
+---
+
+## 2. Elevated Command Broker (`broker/` and `compose.yml`)
+
+Agents request elevated host execution (`(host, argv, reason)`) from `mpa`; an administrator approves or denies each request in the web UI or API, minting a short-lived, host-bound single-use token redeemed by `/usr/local/sbin/exec-elevated-command`.
+
+### Quick Start (Docker Compose)
+
+1. Start the broker (defaults to SQLite WAL on `/data/approvals.db`):
+   ```bash
+   docker compose up -d --build
+   ```
+   Copy `.env.example` to `.env` if you want to override `DATABASE_URL`, `TOKEN_TTL_SECONDS`, or `LOKI_URL`.
+2. Create an `admins` account (approves/denies requests) and an `agents` account (submits/polls requests):
+   ```bash
+   docker compose exec mpa python3 /app/app.py add-user admin admins
+   docker compose exec mpa python3 /app/app.py add-user agent agents
+   ```
+3. Enable the host helper on managed machines:
+   ```yaml
+   agent_access_mpa_enabled: true
+   agent_access_mpa_url: https://mpa.example.invalid
+   ```
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `DATABASE_URL` | `sqlite:////data/approvals.db` | SQLAlchemy URL (`sqlite:////...` or `mysql+pymysql://...`) |
+| `TOKEN_TTL_SECONDS` | `600` | Lifetime of an approved single-use token in seconds |
+| `LOKI_URL` | `""` | Optional Grafana Loki push endpoint for structured audit logs |
+
+Run the broker unit tests:
+
+```bash
+python3 -m unittest discover -s broker/tests -v
+```
+
+---
+
+## 3. Agent Skills (`skills/`)
+
+Point your agent configuration's skills directory at `skills/` (`skills/agentic_ssh` and `skills/agentic_mpa`). When using `mpa`, export these environment variables in the agent runtime:
+
+```bash
+AGENT_MPA_URL=https://mpa.example.invalid
+AGENT_MPA_USER=agent
+AGENT_MPA_PASS=...
+```

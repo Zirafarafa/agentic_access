@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Example /usr/local/sbin/agent/docker-ro wrapper allowing read-only Docker inspection via sudo.
+set -euo pipefail
+
+case "${1:-}" in
+  ps|logs|inspect|stats|images|version|info)
+    exec docker "$@"
+    ;;
+  compose)
+    case "${2:-}" in
+      ps|logs|ls|config)
+        exec docker "$@"
+        ;;
+    esac
+    ;;
+esac
+
+printf 'error: disallowed read-only docker subcommand: %s\n' "${*:-<none>}" >&2
+exit 1

@@ -1,0 +1,11 @@
+---
+# Defaults for agent_access role
+agent_access_user: agent
+agent_access_workspace: /home/agent/workspace
+agent_access_ssh_key: ""
+agent_access_elevated_commands: []
+agent_access_mpa_enabled: false
+agent_access_mpa_url: ""
+
+agent_access_bubblewrap_package: bubblewrap
+agent_access_sshd_service: sshd

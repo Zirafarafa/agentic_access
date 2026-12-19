@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Example /usr/local/sbin/agent/api-cli wrapper injecting a root-owned token while blocking admin subcommands.
+set -euo pipefail
+
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    acl|tokens)
+      printf 'error: %s subcommand is disabled\n' "$arg" >&2
+      exit 1
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+TOKEN_PATH="/etc/agent/service.token"
+if [[ ! -r "$TOKEN_PATH" ]]; then
+  printf 'error: missing or unreadable token file %s\n' "$TOKEN_PATH" >&2
+  exit 1
+fi
+
+SERVICE_TOKEN="$(tr -d '[:space:]' < "$TOKEN_PATH")"
+[[ -n "$SERVICE_TOKEN" ]] || { printf 'error: empty token file %s\n' "$TOKEN_PATH" >&2; exit 1; }
+
+export SERVICE_ADDR="${SERVICE_ADDR:-https://api.example.invalid}"
+export SERVICE_TOKEN
+
+exec /usr/local/bin/service-cli "$@"

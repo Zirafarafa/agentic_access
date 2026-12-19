@@ -1,0 +1,8 @@
+# Managed by Ansible - role: agent_access
+Match User {{ agent_access_user }}
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitTTY yes
+    ForceCommand /usr/local/bin/agent-wrapper
