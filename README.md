@@ -25,7 +25,7 @@ Add the collection subdirectory (`#/ansible`) to `requirements.yml` / `galaxy-re
 
 ```yaml
 collections:
-  - name: https://github.com/<owner>/agentic_access.git#/ansible
+  - name: https://github.com/zirafarafa/agentic_access.git#/ansible
     type: git
     version: main
 ```
@@ -84,7 +84,7 @@ Agents request elevated host execution (`(host, user, argv, reason)` with option
    docker compose up -d --build
    ```
    Copy `.env.example` to `.env` if you want to set `SECRET_KEY` (for persistent browser `/login` sessions) or override `DATABASE_URL`, `PENDING_TTL_SECONDS`, `APPROVED_TTL_SECONDS`, or `LOKI_URL`.
-2. Create an `admins` account (signs into `/login` to review/approve/deny/cancel requests) and an `agents` account (submits requests and polls `/v1/tokens/<token>`):
+2. Create an `admins` password (signs into `/login` to review/approve/deny/cancel requests) and an `agents` Bearer token (submits requests and polls `/v1/tokens/<token>`):
    ```bash
    docker compose exec mpa python3 /app/app.py add-user admin admins
    docker compose exec mpa python3 /app/app.py add-user agent agents
@@ -118,6 +118,5 @@ Point your agent configuration's skills directory at `skills/` (`skills/agentic_
 
 ```bash
 AGENT_MPA_URL=https://mpa.example.invalid
-AGENT_MPA_USER=agent
-AGENT_MPA_PASS=...
+AGENT_MPA_TOKEN=...
 ```

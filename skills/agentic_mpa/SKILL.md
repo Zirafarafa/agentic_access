@@ -4,8 +4,8 @@ description: >-
   Use when a host mutation, service restart, container rollout, or privileged
   CLI requires elevated privileges outside a read-only sandbox (e.g., EROFS,
   Permission denied, bwrap sudo blocks, or missing local CLI/socket) via an
-  mpa approval broker (AGENT_MPA_URL, AGENT_MPA_USER, AGENT_MPA_PASS). Do not
-  use for routine read-only queries or interactive password, SSH, or Git prompts.
+  mpa approval broker (AGENT_MPA_URL, AGENT_MPA_TOKEN). Do not use for
+  routine read-only queries or interactive password, SSH, or Git prompts.
 ---
 
 # Elevated Command Approval (`mpa`)
@@ -19,19 +19,20 @@ description: >-
 
 ## Approval & Execution Workflow
 
-Requires `AGENT_MPA_URL`, `AGENT_MPA_USER`, and `AGENT_MPA_PASS` in the environment.
+Requires `AGENT_MPA_URL` and `AGENT_MPA_TOKEN` in the environment.
 
 1. **Submit & Save Token:** Submit with explicit `user` and the narrowest auditable `argv` (avoid inline shells like `bash -c` or `python3 -c` when a single-purpose binary works, and never attach secrets). Save the single-use `token` returned once in the `201` response (`GET` queries never re-expose it):
    ```bash
-   curl -sf -u "$AGENT_MPA_USER:$AGENT_MPA_PASS" \
-     -H 'Content-Type: application/json' \
-     -d '{"host":"<host>","user":"<target_user>","argv":["<cmd>","<arg>"],"reason":"<concise reason>"}' \
-     "${AGENT_MPA_URL%/}/v1/requests"
+   printf 'header = "Authorization: Bearer %s"\n' "$AGENT_MPA_TOKEN" | \
+     curl -sf -K - -H 'Content-Type: application/json' \
+       -d '{"host":"<host>","user":"<target_user>","argv":["<cmd>","<arg>"],"reason":"<concise reason>"}' \
+       "${AGENT_MPA_URL%/}/v1/requests"
    ```
    Optional fields: `"working_dir": "/abs/path"` (must exist on the target host) and `"files": [{"name": "patch.diff", "content": "..."}]` (UTF-8 text only, no `\x00` bytes; `.diff` attachments render visually for review).
 2. **Notify, Poll, or Withdraw:** Print request `id` and `${AGENT_MPA_URL%/}/`, then poll `GET "${AGENT_MPA_URL%/}/v1/tokens/<token>"` via `schedule` every `2m–3m` (never shell `sleep`; UI/listing endpoints are `admins`-only). Pending requests expire `2h` after minting; approved tokens expire `30m` after approval. Read `decision_reason` if `denied` or `cancelled`, or withdraw a superfluous pending request:
    ```bash
-   curl -sf -u "$AGENT_MPA_USER:$AGENT_MPA_PASS" -X POST "${AGENT_MPA_URL%/}/v1/tokens/<token>/withdraw"
+   printf 'header = "Authorization: Bearer %s"\n' "$AGENT_MPA_TOKEN" | \
+     curl -sf -K - -X POST "${AGENT_MPA_URL%/}/v1/tokens/<token>/withdraw"
    ```
 3. **Execute** once `approved`:
    ```bash
