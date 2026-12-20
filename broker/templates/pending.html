@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}mpa — pending ({{ pending_count }}){% endblock %}
+{% block head_extra %}<meta http-equiv="refresh" content="15" />{% endblock %}
+{% block content %}
+<div class="scroll">
+  <table>
+    <thead>
+      <tr>
+        <th>Token</th>
+        <th>Target</th>
+        <th>Command &amp; Reason</th>
+        <th>Files</th>
+        <th>Expires</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for cmd in commands %}
+      <tr>
+        <td class="mono muted"><a href="/requests/{{ cmd.id }}">#{{ cmd.id }} · {{ cmd.token_prefix }}</a></td>
+        <td class="mono">{{ cmd.user }}@{{ cmd.host }}</td>
+        <td>
+          <div class="mono"><a href="/requests/{{ cmd.id }}">{{ cmd.argv | format_argv }}</a></div>
+          <div class="muted">{{ cmd.reason }}</div>
+        </td>
+        <td class="muted">{{ cmd.file_count }}{% if cmd.has_diff %} (.diff){% endif %}</td>
+        <td class="muted">{{ cmd.pending_expires_at | fmt_ts }}</td>
+        <td>
+          <div class="row">
+            {% if user.grp == 'admins' %}
+            <form method="post" action="/v1/requests/{{ cmd.id }}/approve">
+              <input type="hidden" name="next" value="/" />
+              <button type="submit" class="btn btn-approve">Approve</button>
+            </form>
+            {% endif %}
+            <a href="/requests/{{ cmd.id }}" class="btn">Review</a>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No pending requests.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
