@@ -83,8 +83,8 @@ Agents request elevated host execution (`(host, user, argv, reason)` with option
    ```bash
    docker compose up -d --build
    ```
-   Copy `.env.example` to `.env` if you want to override `DATABASE_URL`, `PENDING_TTL_SECONDS`, `APPROVED_TTL_SECONDS`, or `LOKI_URL`.
-2. Create an `admins` account (approves/denies requests) and an `agents` account (submits/polls requests):
+   Copy `.env.example` to `.env` if you want to set `SECRET_KEY` (for persistent browser `/login` sessions) or override `DATABASE_URL`, `PENDING_TTL_SECONDS`, `APPROVED_TTL_SECONDS`, or `LOKI_URL`.
+2. Create an `admins` account (signs into `/login` to review/approve/deny/cancel requests) and an `agents` account (submits requests and polls `/v1/tokens/<token>`):
    ```bash
    docker compose exec mpa python3 /app/app.py add-user admin admins
    docker compose exec mpa python3 /app/app.py add-user agent agents
@@ -101,6 +101,7 @@ Agents request elevated host execution (`(host, user, argv, reason)` with option
 | `PENDING_TTL_SECONDS` | `7200` | Lifetime of an unapproved pending request from minting in seconds |
 | `APPROVED_TTL_SECONDS` | `1800` | Lifetime of an approved single-use token from approval in seconds |
 | `LOKI_URL` | `""` | Optional Grafana Loki push endpoint for structured audit logs |
+| `SECRET_KEY` | Random on startup | Secret key signing browser `/login` session cookies (set persistently in production) |
 
 Run the broker unit tests:
 

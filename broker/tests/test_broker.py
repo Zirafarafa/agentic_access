@@ -211,14 +211,20 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(req1["pending_expires_at"], int(req1["created_at"]) + broker_app.PENDING_TTL_SECONDS)
         self.assertIsNone(req1["approved_expires_at"])
 
-        # Subsequent status queries work by token or id for agents/admins without re-exposing token.
-        for path in (f"/v1/tokens/{token1}", f"/v1/requests/{req1['id']}"):
-            for caller in (AGENT, AGENT2, ADMIN):
-                st, _, polled = self.req_json("GET", path, auth=caller)
-                self.assertEqual(st, 200)
-                assert isinstance(polled, dict)
-                self.assertNotIn("token", polled)
-                self.assertEqual((polled["user"], polled["working_dir"]), ("chris", "/srv/app"))
+        # Token queries work for any authenticated agent/admin holding the token;
+        # UUID request lookup & listing are admins-only.
+        for caller in (AGENT, AGENT2, ADMIN):
+            st, _, polled = self.req_json("GET", f"/v1/tokens/{token1}", auth=caller)
+            self.assertEqual(st, 200)
+            assert isinstance(polled, dict)
+            self.assertNotIn("token", polled)
+            self.assertEqual((polled["user"], polled["working_dir"]), ("chris", "/srv/app"))
+
+        self.assertRegex(str(req1["id"]), r"^[0-9a-f]{32}$")
+        self.assertEqual(self.req_json("GET", f"/v1/requests/{req1['id']}", auth=ADMIN)[0], 200)
+        for agent_path in ("/", "/history", f"/requests/{req1['id']}", "/v1/requests", f"/v1/requests/{req1['id']}"):
+            self.assertEqual(self.req("GET", agent_path, auth=AGENT)[0], 403)
+            self.assertEqual(self.req("GET", agent_path, auth=AGENT2)[0], 403)
 
         self.assertEqual(self.req_json("GET", "/v1/tokens/bad", auth=AGENT)[0], 400)
         self.assertEqual(self.req_json("GET", f"/v1/tokens/{'Z' * 43}", auth=AGENT)[0], 404)
@@ -234,11 +240,13 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(self.req_json("POST", f"/v1/requests/{req2['id']}/deny", auth=ADMIN)[0], 400)
         self.assertEqual(self.req_json("POST", f"/v1/requests/{req2['id']}/deny", {"reason": "   "}, auth=ADMIN)[0], 400)
 
+        missing_uuid = "0" * 32
         for method, path in (
             ("GET", "/v1/requests/9999"),
-            ("POST", "/v1/requests/9999/approve"),
-            ("POST", "/v1/requests/9999/deny"),
-            ("POST", "/v1/requests/9999/cancel"),
+            ("GET", f"/v1/requests/{missing_uuid}"),
+            ("POST", f"/v1/requests/{missing_uuid}/approve"),
+            ("POST", f"/v1/requests/{missing_uuid}/deny"),
+            ("POST", f"/v1/requests/{missing_uuid}/cancel"),
             ("POST", f"/v1/tokens/{'Z' * 43}/withdraw"),
         ):
             with self.subTest(missing=(method, path)):
@@ -291,7 +299,7 @@ class BrokerTest(unittest.TestCase):
         req_p_exp = self._submit(reason="pending expiry")
         tok_p_exp = str(req_p_exp["token"])
         with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.execute("UPDATE commands SET pending_expires_at = ? WHERE id = ?", (int(time.time()) - 1, req_p_exp["id"]))
+            conn.execute("UPDATE commands SET pending_expires_at = ? WHERE request_uuid = ?", (int(time.time()) - 1, req_p_exp["id"]))
             conn.commit()
         _, _, p_polled = self.req_json("GET", f"/v1/tokens/{tok_p_exp}", auth=AGENT)
         assert isinstance(p_polled, dict)
@@ -305,7 +313,7 @@ class BrokerTest(unittest.TestCase):
         tok_a_exp = str(req_a_exp["token"])
         now = int(time.time())
         with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.execute("UPDATE commands SET pending_expires_at = ? WHERE id = ?", (now + 60, req_a_exp["id"]))
+            conn.execute("UPDATE commands SET pending_expires_at = ? WHERE request_uuid = ?", (now + 60, req_a_exp["id"]))
             conn.commit()
         st, _, approved = self.req_json("POST", f"/v1/requests/{req_a_exp['id']}/approve", auth=ADMIN)
         self.assertEqual(st, 200)
@@ -313,7 +321,7 @@ class BrokerTest(unittest.TestCase):
         self.assertGreater(int(approved["approved_expires_at"]), int(approved["pending_expires_at"]))
 
         with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.execute("UPDATE commands SET approved_expires_at = ? WHERE id = ?", (int(time.time()) - 1, req_a_exp["id"]))
+            conn.execute("UPDATE commands SET approved_expires_at = ? WHERE request_uuid = ?", (int(time.time()) - 1, req_a_exp["id"]))
             conn.commit()
         _, _, a_polled = self.req_json("GET", f"/v1/tokens/{tok_a_exp}", auth=AGENT)
         assert isinstance(a_polled, dict)
@@ -368,8 +376,9 @@ class BrokerTest(unittest.TestCase):
             ],
         )
 
-        # List API hides token and reports file_count without dumping attachment contents.
-        _, _, listed = self.req_json("GET", "/v1/requests", auth=AGENT)
+        # Admin list API hides token and reports file_count; agents are forbidden (403).
+        self.assertEqual(self.req_json("GET", "/v1/requests", auth=AGENT)[0], 403)
+        _, _, listed = self.req_json("GET", "/v1/requests", auth=ADMIN)
         assert isinstance(listed, list)
         self.assertNotIn("token", listed[0])
         self.assertEqual(listed[0]["file_count"], 2)
@@ -425,12 +434,16 @@ class BrokerTest(unittest.TestCase):
         token2 = str(req2["token"])
         self.req_json("POST", f"/v1/requests/{req2['id']}/approve", auth=ADMIN)
 
-        # Pending tab shows only pending requests, highlights $TMPDIR safely, and hides tokens.
+        _, _, listed = self.req_json("GET", "/v1/requests", auth=ADMIN)
+        assert isinstance(listed, list)
+        req1_id = next(str(item["id"]) for item in listed if item["id"] != req2["id"])
+
+        # Pending tab shows only pending requests indexed by UUID, highlights $TMPDIR safely, and hides tokens.
         st, _, raw_admin = self.req("GET", "/", auth=ADMIN)
         admin_html = raw_admin.decode("utf-8")
         self.assertEqual(st, 200)
-        self.assertIn("/v1/requests/1/approve", admin_html)
-        self.assertIn("/requests/1", admin_html)
+        self.assertIn(f"/v1/requests/{req1_id}/approve", admin_html)
+        self.assertIn(f"/requests/{req1_id}", admin_html)
         self.assertIn('<span class="tmpdir-mark">$TMPDIR</span>', admin_html)
         self.assertNotIn("approved check", admin_html)
         self.assertNotIn(f"/v1/requests/{req2['id']}/cancel", admin_html)
@@ -438,20 +451,14 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", admin_html)
         self.assertNotIn(token2, admin_html)
 
-        _, _, raw_agent = self.req("GET", "/", auth=AGENT)
-        agent_html = raw_agent.decode("utf-8")
-        self.assertNotIn("/approve", agent_html)
-        self.assertNotIn("/deny", agent_html)
-        self.assertNotIn("/cancel", agent_html)
-        self.assertIn("/requests/1", agent_html)
-        self.assertNotIn(token2, agent_html)
+        self.assertEqual(self.req("GET", "/", auth=AGENT)[0], 403)
 
-        # Detail view on pending & approved requests checks RBAC, next-redirect safety, and cancel strip.
-        st, _, raw_detail1 = self.req("GET", "/requests/1", auth=ADMIN)
+        # Detail view on pending & approved requests checks UUID validation, RBAC, and cancel strip.
+        st, _, raw_detail1 = self.req("GET", f"/requests/{req1_id}", auth=ADMIN)
         detail1 = raw_detail1.decode("utf-8")
         self.assertEqual(st, 200)
-        self.assertIn("/v1/requests/1/approve", detail1)
-        self.assertIn("/v1/requests/1/deny", detail1)
+        self.assertIn(f"/v1/requests/{req1_id}/approve", detail1)
+        self.assertIn(f"/v1/requests/{req1_id}/deny", detail1)
         self.assertNotIn("<script>alert(1)</script>", detail1)
 
         _, _, raw_detail2_admin = self.req("GET", f"/requests/{req2['id']}?from=history", auth=ADMIN)
@@ -460,12 +467,9 @@ class BrokerTest(unittest.TestCase):
         self.assertIn(f"/v1/requests/{req2['id']}/cancel", detail2_admin)
         self.assertNotIn(token2, detail2_admin)
 
-        _, _, raw_detail2_agent = self.req("GET", f"/requests/{req2['id']}", auth=AGENT)
-        detail2_agent = raw_detail2_agent.decode("utf-8")
-        self.assertNotIn("/cancel", detail2_agent)
-        self.assertNotIn(token2, detail2_agent)
-
-        self.assertEqual(self.req("GET", "/requests/9999", auth=ADMIN)[0], 404)
+        self.assertEqual(self.req("GET", f"/requests/{req2['id']}", auth=AGENT)[0], 403)
+        self.assertEqual(self.req("GET", "/requests/1", auth=ADMIN)[0], 404)
+        self.assertEqual(self.req("GET", f"/requests/{'0' * 32}", auth=ADMIN)[0], 404)
 
     def test_history_filtering_detail_diff_and_next_redirect(self) -> None:
         diff_content = (
@@ -540,11 +544,12 @@ class BrokerTest(unittest.TestCase):
         self.assertNotIn(tok_patch, detail_html)
 
         # History column filters work individually, combined, and escape LIKE wildcards in q.
-        st, _, raw_hist_all = self.req("GET", "/history", auth=AGENT)
+        self.assertEqual(self.req("GET", "/history", auth=AGENT)[0], 403)
+        st, _, raw_hist_all = self.req("GET", "/history", auth=ADMIN)
         hist_all = raw_hist_all.decode("utf-8")
         self.assertEqual(st, 200)
-        self.assertIn(f"#{req_patch['id']}", hist_all)
-        self.assertIn(f"#{req_denied['id']}", hist_all)
+        self.assertIn(f"/requests/{req_patch['id']}", hist_all)
+        self.assertIn(f"/requests/{req_denied['id']}", hist_all)
 
         _, _, raw_filtered = self.req(
             "GET",
@@ -552,8 +557,8 @@ class BrokerTest(unittest.TestCase):
             auth=ADMIN,
         )
         filtered = raw_filtered.decode("utf-8")
-        self.assertIn(f"#{req_patch['id']}", filtered)
-        self.assertNotIn(f"#{req_denied['id']}", filtered)
+        self.assertIn(f"/requests/{req_patch['id']}", filtered)
+        self.assertNotIn(f"/requests/{req_denied['id']}", filtered)
 
         _, _, raw_wild = self.req("GET", "/history?q=%25", auth=ADMIN)
         self.assertIn("No matching requests.", raw_wild.decode("utf-8"))
@@ -691,6 +696,77 @@ class BrokerTest(unittest.TestCase):
             headers={"Sec-Fetch-Site": "same-origin", "Accept": "application/json"},
         )
         self.assertEqual(st, 200)
+
+    def test_session_login_logout_cookie_and_uuid_isolation(self) -> None:
+        req = self._submit(reason="cookie flow")
+        req_id = str(req["id"])
+        tok = str(req["token"])
+
+        # Browser HTML requests redirect to /login?next=... without prompting Basic Auth; API requests get 401 JSON.
+        for path in ("/", "/history", f"/requests/{req_id}"):
+            st, hdrs, _ = self.req("GET", path, headers={"Accept": "text/html"})
+            self.assertEqual(st, 302)
+            self.assertEqual(hdrs.get("location"), f"/login?next={urllib.parse.quote(path)}")
+
+        st, _, _ = self.req("GET", "/v1/requests", headers={"Accept": "application/json"})
+        self.assertEqual(st, 401)
+
+        # Login form rejects bad passwords (401) and non-admin agents (403).
+        st, _, raw_login = self.req("GET", "/login")
+        self.assertEqual(st, 200)
+        self.assertIn('action="/login"', raw_login.decode("utf-8"))
+
+        self.assertEqual(
+            self.req(
+                "POST",
+                "/login",
+                data=urllib.parse.urlencode({"username": ADMIN[0], "password": "wrong"}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )[0],
+            401,
+        )
+        self.assertEqual(
+            self.req(
+                "POST",
+                "/login",
+                data=urllib.parse.urlencode({"username": AGENT[0], "password": AGENT[1]}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )[0],
+            403,
+        )
+
+        # Admin login sets HttpOnly, SameSite=Lax (and Secure when HTTPS) cookie and grants UI + decision access.
+        with patch.dict(broker_app.app.config, {"SECRET_KEY": "persistent-test-secret"}):
+            login_resp = self.client.post(
+                "/login",
+                data={"username": ADMIN[0], "password": ADMIN[1], "next": f"/requests/{req_id}"},
+                headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "broker.example.test"},
+            )
+            self.assertEqual(login_resp.status_code, 303)
+            self.assertEqual(login_resp.headers["Location"], f"/requests/{req_id}")
+            set_cookie = login_resp.headers.get("Set-Cookie", "")
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("SameSite=Lax", set_cookie)
+            self.assertIn("Secure", set_cookie)
+
+            detail_resp = self.client.get(f"/requests/{req_id}")
+            detail_html = detail_resp.get_data(as_text=True)
+            self.assertEqual(detail_resp.status_code, 200)
+            self.assertIn('action="/logout"', detail_html)
+            self.assertNotIn(tok, detail_html)
+
+            app_resp = self.client.post(
+                f"/v1/requests/{req_id}/approve",
+                data={"next": f"/requests/{req_id}"},
+                headers={"Accept": "text/html"},
+            )
+            self.assertEqual((app_resp.status_code, app_resp.headers["Location"]), (303, f"/requests/{req_id}"))
+
+            # Logout clears the session cookie cleanly.
+            out_resp = self.client.post("/logout")
+            self.assertEqual((out_resp.status_code, out_resp.headers["Location"]), (303, "/login"))
+            after_out = self.client.get("/", headers={"Accept": "text/html"})
+            self.assertEqual((after_out.status_code, after_out.headers["Location"]), (302, "/login?next=/"))
 
 
 if __name__ == "__main__":

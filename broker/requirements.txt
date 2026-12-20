@@ -1,5 +1,4 @@
 flask>=3.0,<4
 gunicorn>=22.0,<24
-Flask-HTTPAuth>=4.8,<5
 SQLAlchemy>=2.0,<3
 PyMySQL>=1.1,<2

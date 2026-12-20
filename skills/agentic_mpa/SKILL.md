@@ -29,7 +29,7 @@ Requires `AGENT_MPA_URL`, `AGENT_MPA_USER`, and `AGENT_MPA_PASS` in the environm
      "${AGENT_MPA_URL%/}/v1/requests"
    ```
    Optional fields: `"working_dir": "/abs/path"` (must exist on the target host) and `"files": [{"name": "patch.diff", "content": "..."}]` (UTF-8 text only, no `\x00` bytes; `.diff` attachments render visually for review).
-2. **Notify, Poll, or Withdraw:** Print request `id` and `${AGENT_MPA_URL%/}/`, then poll `GET "${AGENT_MPA_URL%/}/v1/requests/<id>"` (or `/v1/tokens/<token>`) via `schedule` every `2m–3m` (never shell `sleep`). Pending requests expire `2h` after minting; approved tokens expire `30m` after approval. Read `decision_reason` if `denied` or `cancelled`, or withdraw a superfluous pending request:
+2. **Notify, Poll, or Withdraw:** Print request `id` and `${AGENT_MPA_URL%/}/`, then poll `GET "${AGENT_MPA_URL%/}/v1/tokens/<token>"` via `schedule` every `2m–3m` (never shell `sleep`; UI/listing endpoints are `admins`-only). Pending requests expire `2h` after minting; approved tokens expire `30m` after approval. Read `decision_reason` if `denied` or `cancelled`, or withdraw a superfluous pending request:
    ```bash
    curl -sf -u "$AGENT_MPA_USER:$AGENT_MPA_PASS" -X POST "${AGENT_MPA_URL%/}/v1/tokens/<token>/withdraw"
    ```

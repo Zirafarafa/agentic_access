@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mpa — sign in</title>
+  <style>
+    :root { --bg: #fff; --surf: #f6f8fa; --bd: #d0d7de; --fg: #1f2328; --mut: #59636e; --pri: #0969da; --err: #cf222e; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #0d1117; --surf: #161b22; --bd: #30363d; --fg: #e6edf3; --mut: #8b949e; --pri: #58a6ff; --err: #f85149; }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 48px auto; max-width: 340px; padding: 0 16px; background: var(--bg); color: var(--fg); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    form { border: 1px solid var(--bd); border-radius: 4px; background: var(--surf); padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+    label { display: flex; flex-direction: column; gap: 4px; font-weight: 500; }
+    input, button { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--bd); border-radius: 3px; padding: 7px 9px; }
+    button { background: var(--pri); border-color: var(--pri); color: #fff; font-weight: 600; cursor: pointer; margin-top: 4px; }
+    .err { color: var(--err); font-size: 12px; margin: 0; }
+  </style>
+</head>
+<body>
+  <form method="post" action="/login">
+    <strong>mpa — approval broker</strong>
+    {% if error %}<p class="err">{{ error }}</p>{% endif %}
+    <input type="hidden" name="next" value="{{ next_url }}" />
+    <label>Username <input type="text" name="username" autocomplete="username" required autofocus /></label>
+    <label>Password <input type="password" name="password" autocomplete="current-password" required /></label>
+    <button type="submit">Sign in</button>
+  </form>
+</body>
+</html>

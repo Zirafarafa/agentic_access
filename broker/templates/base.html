@@ -57,7 +57,14 @@
       <a href="/" class="{% if active_tab == 'pending' %}active{% endif %}">Pending ({{ pending_count }})</a>
       <a href="/history" class="{% if active_tab == 'history' %}active{% endif %}">History ({{ history_count }})</a>
     </nav>
-    <span class="muted">{{ user.username }} ({{ user.grp }})</span>
+    <div class="row">
+      <span class="muted">{{ user.username }} ({{ user.grp }})</span>
+      {% if session.get('user') %}
+      <form method="post" action="/logout" style="margin:0">
+        <button type="submit" class="btn">Sign out</button>
+      </form>
+      {% endif %}
+    </div>
   </header>
   {% block content %}{% endblock %}
 </body>
