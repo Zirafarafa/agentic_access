@@ -60,11 +60,9 @@
     </nav>
     <div class="row">
       <span class="muted">{{ user.username }} ({{ user.grp }})</span>
-      {% if session.get('user') %}
       <form method="post" action="/logout" style="margin:0">
         <button type="submit" class="btn">Sign out</button>
       </form>
-      {% endif %}
     </div>
   </header>
   {% endif %}

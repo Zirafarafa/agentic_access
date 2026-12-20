@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Iterator
@@ -28,8 +27,8 @@ if str(BROKER_DIR) not in sys.path:
 import app as broker_app  # noqa: E402
 
 ADMIN = ("alice-admin", "admin-pass-1")
-AGENT = ("bob-agent", "agent-pass-1")
-AGENT2 = ("carol-agent", "agent-pass-2")
+AGENT = ("bob-agent", "bob-bearer-token-1")
+AGENT2 = ("carol-agent", "carol-bearer-token-2")
 
 
 class BrokerTest(unittest.TestCase):
@@ -40,22 +39,18 @@ class BrokerTest(unittest.TestCase):
         broker_app.app.config["DATABASE_URL"] = self.db_url
         broker_app.dispose_engine(self.db_url)
         broker_app.init_db(self.db_url)
-        broker_app.upsert_user(ADMIN[0], generate_password_hash(ADMIN[1]), "admins")
-        broker_app.upsert_user(AGENT[0], generate_password_hash(AGENT[1]), "agents")
-        broker_app.upsert_user(AGENT2[0], generate_password_hash(AGENT2[1]), "agents")
+        broker_app.upsert_user(ADMIN[0], "admins", password_hash=generate_password_hash(ADMIN[1]))
+        broker_app.upsert_user(AGENT[0], "agents", api_token_hash=broker_app._token_hash(AGENT[1]))
+        broker_app.upsert_user(AGENT2[0], "agents", api_token_hash=broker_app._token_hash(AGENT2[1]))
         self.client = broker_app.app.test_client()
+        self.admin_client = broker_app.app.test_client()
+        login = self.admin_client.post("/login", data={"username": ADMIN[0], "password": ADMIN[1]})
+        self.assertEqual(login.status_code, 303)
 
     def tearDown(self) -> None:
         broker_app.dispose_engine(self.db_url)
         broker_app.app.config.pop("DATABASE_URL", None)
         self.tmpdir.cleanup()
-
-    @staticmethod
-    def _auth_hdr(auth: tuple[str, str] | None) -> dict[str, str]:
-        if auth is None:
-            return {}
-        creds = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
-        return {"Authorization": f"Basic {creds}"}
 
     def req(
         self,
@@ -67,13 +62,16 @@ class BrokerTest(unittest.TestCase):
         headers: dict[str, str] | None = None,
         data: bytes | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        hdrs = {**self._auth_hdr(auth), **(headers or {})}
+        client = self.admin_client if auth == ADMIN else self.client
+        hdrs = dict(headers or {})
+        if auth is not None and auth != ADMIN:
+            hdrs["Authorization"] = f"Bearer {auth[1]}"
         kwargs: dict[str, object] = {"headers": hdrs}
         if payload is not None:
             kwargs["json"] = payload
         elif data is not None:
             kwargs["data"] = data
-        resp = self.client.open(path, method=method, **kwargs)
+        resp = client.open(path, method=method, **kwargs)
         return resp.status_code, {k.lower(): v for k, v in resp.headers.items()}, resp.get_data()
 
     def req_json(
@@ -156,7 +154,17 @@ class BrokerTest(unittest.TestCase):
             with self.subTest(unauth=(method, path)):
                 st, hdrs, _ = self.req(method, path)
                 self.assertEqual(st, 401)
-                self.assertIn("Basic", hdrs.get("www-authenticate", ""))
+                self.assertNotIn("www-authenticate", hdrs)
+
+        # HTTP Basic Auth headers are rejected without a Basic challenge header.
+        for path in ("/", "/v1/requests"):
+            st, hdrs, _ = self.req(
+                "GET",
+                path,
+                headers={"Authorization": "Basic YWxpY2UtYWRtaW46YWRtaW4tcGFzcy0x", "Accept": "text/html"},
+            )
+            self.assertEqual(st, 401)
+            self.assertNotIn("www-authenticate", hdrs)
 
         for bad_payload in (
             {"host": "", "user": "root", "argv": ["id"], "reason": "ok"},
@@ -204,7 +212,7 @@ class BrokerTest(unittest.TestCase):
         )
         self.assertEqual(st, 413)
 
-        req1 = self._submit(host="host-a", user="chris", working_dir="/srv/app", reason="run check")
+        req1 = self._submit(host="host-a", user="deploy", working_dir="/srv/app", reason="run check")
         token1 = str(req1["token"])
         self.assertRegex(token1, r"^[A-Za-z0-9_-]{32,64}$")
         self.assertEqual(req1["status"], "pending")
@@ -218,7 +226,7 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(st, 200)
             assert isinstance(polled, dict)
             self.assertNotIn("token", polled)
-            self.assertEqual((polled["user"], polled["working_dir"]), ("chris", "/srv/app"))
+            self.assertEqual((polled["user"], polled["working_dir"]), ("deploy", "/srv/app"))
 
         self.assertRegex(str(req1["id"]), r"^[0-9a-f]{32}$")
         self.assertEqual(self.req_json("GET", f"/v1/requests/{req1['id']}", auth=ADMIN)[0], 200)
@@ -482,7 +490,7 @@ class BrokerTest(unittest.TestCase):
             " unchanged=true\n"
         )
         req_patch = self._submit(
-            host="snark",
+            host="node-a",
             user="deploy",
             working_dir="/srv/app",
             argv=["patch", "-p1", "-i", "$TMPDIR/change.diff"],
@@ -496,7 +504,7 @@ class BrokerTest(unittest.TestCase):
         tok_patch = str(req_patch["token"])
 
         req_denied = self._submit(
-            host="ceph",
+            host="node-b",
             user="root",
             argv=["rm", "-rf", "/var/tmp/x"],
             reason="cleanup tmp",
@@ -522,10 +530,10 @@ class BrokerTest(unittest.TestCase):
         )
         self.assertEqual((st, hdrs.get("location")), (303, "/"))
 
-        # Complete first request so history holds both completed (snark/deploy/bob) and denied (ceph/root/carol).
-        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": tok_patch, "host": "snark"})[0], 200)
+        # Complete first request so history holds both completed (node-a/deploy/bob) and denied (node-b/root/carol).
+        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": tok_patch, "host": "node-a"})[0], 200)
         self.assertEqual(
-            self.req_json("POST", "/v1/complete", {"token": tok_patch, "host": "snark", "exit_code": 0, "duration_ms": 88})[0],
+            self.req_json("POST", "/v1/complete", {"token": tok_patch, "host": "node-a", "exit_code": 0, "duration_ms": 88})[0],
             200,
         )
 
@@ -542,6 +550,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("&lt;b&gt;raw text&lt;/b&gt;", detail_html)
         self.assertNotIn("<script>xss</script>", detail_html)
         self.assertIn("rc=0 (88ms)", detail_html)
+        self.assertIn('action="/logout"', detail_html)
         self.assertNotIn(tok_patch, detail_html)
 
         # History column filters work individually, combined, and escape LIKE wildcards in q.
@@ -549,12 +558,13 @@ class BrokerTest(unittest.TestCase):
         st, _, raw_hist_all = self.req("GET", "/history", auth=ADMIN)
         hist_all = raw_hist_all.decode("utf-8")
         self.assertEqual(st, 200)
+        self.assertIn('action="/logout"', hist_all)
         self.assertIn(f"/requests/{req_patch['id']}", hist_all)
         self.assertIn(f"/requests/{req_denied['id']}", hist_all)
 
         _, _, raw_filtered = self.req(
             "GET",
-            "/history?status=completed&host=snark&user=deploy&requester=bob-agent&q=change.diff",
+            "/history?status=completed&host=node-a&user=deploy&requester=bob-agent&q=change.diff",
             auth=ADMIN,
         )
         filtered = raw_filtered.decode("utf-8")
@@ -566,20 +576,33 @@ class BrokerTest(unittest.TestCase):
 
     def test_cli_add_user_and_audit_log(self) -> None:
         env = dict(os.environ, DATABASE_URL=self.db_url)
-        for grp, pw in (("agents", "first-pw"), ("admins", "second-pw")):
-            res = subprocess.run(
-                [sys.executable, "-B", str(BROKER_DIR / "app.py"), "add-user", "cli-user", grp],
-                input=f"{pw}\n",
-                text=True,
-                capture_output=True,
-                env=env,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
+        gen_agent = subprocess.run(
+            [sys.executable, "-B", str(BROKER_DIR / "app.py"), "add-user", "cli-agent", "agents"],
+            input="",
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(gen_agent.returncode, 0, gen_agent.stderr)
+        self.assertIn("Bearer token (save now, shown once): ", gen_agent.stdout)
+        cli_token = gen_agent.stdout.split("Bearer token (save now, shown once): ", 1)[1].strip()
+        self.assertEqual(
+            self.req_json("GET", f"/v1/tokens/{'Z' * 43}", auth=("cli-agent", cli_token))[0],
+            404,
+        )
 
-        self.assertIsNone(broker_app.authenticate_user("cli-user", "first-pw"))
-        user = broker_app.authenticate_user("cli-user", "second-pw")
-        self.assertEqual(user, broker_app.User("cli-user", "admins"))
+        res = subprocess.run(
+            [sys.executable, "-B", str(BROKER_DIR / "app.py"), "add-user", "cli-admin", "admins"],
+            input="second-pw\n",
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(broker_app.authenticate_user("cli-admin", "second-pw"), broker_app.User("cli-admin", "admins"))
+        self.assertIsNone(broker_app.authenticate_user("cli-agent", "anything"))
 
         with closing(sqlite3.connect(self.db_path)) as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -733,7 +756,7 @@ class BrokerTest(unittest.TestCase):
                 data=urllib.parse.urlencode({"username": AGENT[0], "password": AGENT[1]}).encode(),
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )[0],
-            403,
+            401,
         )
 
         # Admin login sets HttpOnly, SameSite=Lax (and Secure when enabled) cookie and grants UI + decision access.

@@ -68,7 +68,8 @@ users = Table(
     "users",
     metadata,
     Column("username", String(255), primary_key=True),
-    Column("password_hash", Text, nullable=False),
+    Column("password_hash", Text, nullable=True),
+    Column("api_token_hash", String(64), nullable=True, unique=True),
     Column("grp", String(16), nullable=False),
     CheckConstraint("grp IN ('admins', 'agents')", name="ck_users_grp"),
 )
@@ -228,26 +229,32 @@ def init_db(database_url: str | None = None) -> None:
         _initialized_urls.add(url)
 
 
-def upsert_user(username: str, password_hash: str, grp: str, database_url: str | None = None) -> None:
-    """Create or update a user in the users table."""
+def upsert_user(
+    username: str,
+    grp: str,
+    *,
+    password_hash: str | None = None,
+    api_token_hash: str | None = None,
+    database_url: str | None = None,
+) -> None:
+    """Create or update a user credential in the users table."""
     if not username:
         raise ValueError("invalid username")
     if grp not in ("admins", "agents"):
         raise ValueError("group must be 'admins' or 'agents'")
+    if (password_hash is None) == (api_token_hash is None):
+        raise ValueError("provide exactly one of password_hash or api_token_hash")
     engine = _get_engine(database_url)
     with engine.begin() as conn:
         existing = conn.execute(select(users.c.username).where(users.c.username == username)).first()
+        values = {"password_hash": password_hash, "api_token_hash": api_token_hash, "grp": grp}
         if existing is None:
-            conn.execute(insert(users).values(username=username, password_hash=password_hash, grp=grp))
+            conn.execute(insert(users).values(username=username, **values))
         else:
-            conn.execute(
-                update(users)
-                .where(users.c.username == username)
-                .values(password_hash=password_hash, grp=grp)
-            )
+            conn.execute(update(users).where(users.c.username == username).values(**values))
 
 
-def _lookup_user(username: str) -> tuple[User, str] | None:
+def _lookup_user(username: str) -> tuple[User, str | None] | None:
     with _get_engine().connect() as conn:
         row = conn.execute(
             select(users.c.username, users.c.password_hash, users.c.grp).where(users.c.username == username)
@@ -257,10 +264,20 @@ def _lookup_user(username: str) -> tuple[User, str] | None:
     return User(username=row.username, grp=row.grp), row.password_hash
 
 
+def _lookup_user_by_token(token: str) -> User | None:
+    with _get_engine().connect() as conn:
+        row = conn.execute(
+            select(users.c.username, users.c.grp).where(users.c.api_token_hash == _token_hash(token))
+        ).first()
+    if row is None:
+        return None
+    return User(username=row.username, grp=row.grp)
+
+
 def authenticate_user(username: str, password: str) -> User | None:
     """Verify username and password against stored hash."""
     found = _lookup_user(username)
-    if found is None or not check_password_hash(found[1], password):
+    if found is None or not found[1] or not check_password_hash(found[1], password):
         return None
     return found[0]
 
@@ -293,14 +310,13 @@ def _resolve_auth_user() -> User | None:
     auth_header = request.headers.get("Authorization")
     if auth_header is not None:
         ip = request.remote_addr or "unknown"
-        scheme = auth_header.split(None, 1)[0].lower() if auth_header.strip() else ""
-        cred = request.authorization
-        if scheme != "basic" or cred is None or not cred.username:
-            _audit("anonymous", "auth_failed", None, ip=ip, reason="invalid_auth_header" if scheme != "basic" or cred is None else "missing_username")
+        parts = auth_header.strip().split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            _audit("anonymous", "auth_failed", None, ip=ip, reason="invalid_auth_header")
             return None
-        user = authenticate_user(cred.username, cred.password or "")
+        user = _lookup_user_by_token(parts[1].strip())
         if user is None:
-            _audit(cred.username, "auth_failed", None, ip=ip, reason="bad_credentials")
+            _audit("anonymous", "auth_failed", None, ip=ip, reason="invalid_bearer_token")
         return user
 
     sess_username = session.get("user")
@@ -321,7 +337,7 @@ def _require_auth(role: str | None = None) -> Callable[[Callable[..., Any]], Cal
                 if request.method == "GET" and "Authorization" not in request.headers and _prefers_html():
                     return redirect(f"/login?next={urllib.parse.quote(_safe_redirect_target(request.path))}", code=302)
                 msg = "invalid credentials" if "Authorization" in request.headers else "authentication required"
-                return jsonify(error=msg), 401, {"WWW-Authenticate": 'Basic realm="Agent Elevated Exec"'}
+                return jsonify(error=msg), 401
             if role is not None and user.grp != role:
                 return jsonify(error="admin privileges required"), 403
             g.user = user
@@ -1108,19 +1124,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Elevated exec approval broker")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("serve", help="Run the Flask development server")
-    add_user_parser = subparsers.add_parser("add-user", help="Create or update a user")
-    add_user_parser.add_argument("username", help="Username for HTTP Basic Auth")
+    add_user_parser = subparsers.add_parser("add-user", help="Create or update an admin password or agent API token")
+    add_user_parser.add_argument("username", help="Username")
     add_user_parser.add_argument("grp", choices=("admins", "agents"), help="User group (admins or agents)")
     args = parser.parse_args(argv)
 
     init_db()
     if args.command == "add-user":
-        password = getpass.getpass("Password: ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
-        if not password:
-            print("error: password must not be empty", file=sys.stderr)
-            return 1
-        upsert_user(args.username, generate_password_hash(password), args.grp)
-        print(f"Upserted user {args.username!r} in group {args.grp!r}")
+        if args.grp == "admins":
+            password = getpass.getpass("Password: ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
+            if not password:
+                print("error: password must not be empty", file=sys.stderr)
+                return 1
+            upsert_user(args.username, args.grp, password_hash=generate_password_hash(password))
+            print(f"Upserted admin {args.username!r}")
+            return 0
+        provided = "" if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
+        api_token = provided or secrets.token_urlsafe(32)
+        upsert_user(args.username, args.grp, api_token_hash=_token_hash(api_token))
+        print(f"Upserted agent {args.username!r}")
+        if not provided:
+            print(f"Bearer token (save now, shown once): {api_token}")
         return 0
 
     app.run(host="0.0.0.0", port=8080, threaded=True)
