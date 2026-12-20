@@ -1,96 +1,69 @@
 {% extends "base.html" %}
 {% block title %}mpa — history{% endblock %}
 {% block content %}
-<main>
-  <form class="toolbar" method="get" action="/history">
-    <select name="status" aria-label="Status">
-      <option value="">Status: any</option>
-      {% for st in history_statuses %}
-      <option value="{{ st }}" {% if filters.status == st %}selected{% endif %}>{{ st }}</option>
-      {% endfor %}
-    </select>
-    <select name="host" aria-label="Host">
-      <option value="">Host: any</option>
-      {% for h in options.hosts %}
-      <option value="{{ h }}" {% if filters.host == h %}selected{% endif %}>{{ h }}</option>
-      {% endfor %}
-    </select>
-    <select name="user" aria-label="Target User">
-      <option value="">User: any</option>
-      {% for u in options.users %}
-      <option value="{{ u }}" {% if filters.user == u %}selected{% endif %}>{{ u }}</option>
-      {% endfor %}
-    </select>
-    <select name="requester" aria-label="Requester">
-      <option value="">Requester: any</option>
-      {% for req_user in options.requesters %}
-      <option value="{{ req_user }}" {% if filters.requester == req_user %}selected{% endif %}>{{ req_user }}</option>
-      {% endfor %}
-    </select>
-    <input type="text" name="q" value="{{ filters.q }}" placeholder="Filter command..." aria-label="Command" />
-    <button type="submit" class="btn">Filter</button>
-    <a href="/history" class="btn">Clear</a>
-  </form>
+<form class="row" style="margin-bottom:12px" method="get" action="/history">
+  <select name="status" aria-label="Status">
+    <option value="">Status: any</option>
+    {% for st in history_statuses %}
+    <option value="{{ st }}" {% if filters.status == st %}selected{% endif %}>{{ st }}</option>
+    {% endfor %}
+  </select>
+  <select name="host" aria-label="Host">
+    <option value="">Host: any</option>
+    {% for h in options.hosts %}
+    <option value="{{ h }}" {% if filters.host == h %}selected{% endif %}>{{ h }}</option>
+    {% endfor %}
+  </select>
+  <select name="user" aria-label="Target User">
+    <option value="">User: any</option>
+    {% for u in options.users %}
+    <option value="{{ u }}" {% if filters.user == u %}selected{% endif %}>{{ u }}</option>
+    {% endfor %}
+  </select>
+  <select name="requester" aria-label="Requester">
+    <option value="">Requester: any</option>
+    {% for r in options.requesters %}
+    <option value="{{ r }}" {% if filters.requester == r %}selected{% endif %}>{{ r }}</option>
+    {% endfor %}
+  </select>
+  <input type="text" name="q" value="{{ filters.q }}" placeholder="Filter command..." aria-label="Command" />
+  <button type="submit" class="btn">Filter</button>
+  <a href="/history" class="btn">Clear</a>
+</form>
 
-  <div class="table-box">
-    <table>
-      <thead>
-        <tr>
-          <th>Token</th>
-          <th>Status</th>
-          <th>Target</th>
-          <th>Command</th>
-          <th>Files</th>
-          <th>Requester</th>
-          <th>Result</th>
-          <th style="text-align:right">Details</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for cmd in commands %}
-        <tr>
-          <td class="mono muted"><a class="link" href="/requests/{{ cmd.id }}?from=history">#{{ cmd.id }} · {{ cmd.token_prefix }}</a></td>
-          <td><span class="status"><span class="dot dot-{{ cmd.status }}"></span>{{ cmd.status }}</span></td>
-          <td class="mono">{{ cmd.user }}@{{ cmd.host }}</td>
-          <td class="mono cmd-cell">{{ cmd.argv | format_argv }}</td>
-          <td class="muted num">{{ cmd.file_count }}{% if cmd.has_diff %} (.diff){% endif %}</td>
-          <td>{{ cmd.requested_by }}</td>
-          <td class="num">
-            {% if cmd.exit_code is not none %}<span class="mono">rc={{ cmd.exit_code }} ({{ cmd.duration_ms }}ms)</span>
-            {% elif cmd.decision_reason %}<span class="muted">{{ cmd.decision_reason }}</span>
-            {% elif cmd.status == 'approved' %}<span class="muted">until {{ cmd.approved_expires_at | fmt_ts }}</span>
-            {% else %}<span class="muted">—</span>{% endif %}
-          </td>
-          <td style="text-align:right"><a class="link" href="/requests/{{ cmd.id }}?from=history">View</a></td>
-        </tr>
-        {% else %}
-        <tr><td colspan="8" class="muted" style="text-align:center;padding:20px;">No matching requests.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-
-  <div class="mobile-cards">
-    {% for cmd in commands %}
-    <div class="m-row">
-      <div class="m-top">
-        <span class="status"><span class="dot dot-{{ cmd.status }}"></span>{{ cmd.status }}</span>
-        <span class="mono muted">#{{ cmd.id }} · {{ cmd.token_prefix }}</span>
-      </div>
-      <div class="mono"><strong>{{ cmd.user }}@{{ cmd.host }}</strong></div>
-      <div class="mono cmd-cell">{{ cmd.argv | format_argv }}</div>
-      <div class="m-top">
-        <span class="num">
+<div class="scroll">
+  <table>
+    <thead>
+      <tr>
+        <th>Token</th>
+        <th>Status</th>
+        <th>Target</th>
+        <th>Command</th>
+        <th>Files</th>
+        <th>Requester</th>
+        <th>Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for cmd in commands %}
+      <tr>
+        <td class="mono muted"><a href="/requests/{{ cmd.id }}?from=history">#{{ cmd.id }} · {{ cmd.token_prefix }}</a></td>
+        <td>{{ cmd.status }}</td>
+        <td class="mono">{{ cmd.user }}@{{ cmd.host }}</td>
+        <td class="mono"><a href="/requests/{{ cmd.id }}?from=history">{{ cmd.argv | format_argv }}</a></td>
+        <td class="muted">{{ cmd.file_count }}{% if cmd.has_diff %} (.diff){% endif %}</td>
+        <td>{{ cmd.requested_by }}</td>
+        <td>
           {% if cmd.exit_code is not none %}<span class="mono">rc={{ cmd.exit_code }} ({{ cmd.duration_ms }}ms)</span>
           {% elif cmd.decision_reason %}<span class="muted">{{ cmd.decision_reason }}</span>
+          {% elif cmd.status == 'approved' %}<span class="muted">until {{ cmd.approved_expires_at | fmt_ts }}</span>
           {% else %}<span class="muted">—</span>{% endif %}
-        </span>
-        <a class="link" href="/requests/{{ cmd.id }}?from=history">Open</a>
-      </div>
-    </div>
-    {% else %}
-    <div class="m-row muted" style="text-align:center;padding:18px;">No matching requests.</div>
-    {% endfor %}
-  </div>
-</main>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="muted">No matching requests.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endblock %}

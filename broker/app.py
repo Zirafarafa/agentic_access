@@ -505,47 +505,35 @@ def _serialize_ui_rows(conn: Any, rows: Sequence[RowMapping]) -> list[dict[str, 
     return items
 
 
-def _parse_diff_lines(content: str) -> list[dict[str, Any]]:
-    """Parse unified diff text into line-numbered display rows."""
-    rows: list[dict[str, Any]] = []
-    old_ln, new_ln = 0, 0
-    old_rem, new_rem = 0, 0
+def _parse_diff_lines(content: str) -> list[tuple[str, int | str, int | str, str]]:
+    """Parse unified diff text into (kind, old_ln, new_ln, text) tuples."""
+    rows: list[tuple[str, int | str, int | str, str]] = []
+    old_ln = new_ln = old_rem = new_rem = 0
 
     for line in content.splitlines():
-        hunk = _HUNK_RE.match(line)
-        if hunk:
-            old_ln = int(hunk.group(1))
-            old_rem = int(hunk.group(2)) if hunk.group(2) is not None else 1
-            new_ln = int(hunk.group(3))
-            new_rem = int(hunk.group(4)) if hunk.group(4) is not None else 1
-            rows.append({"kind": "hunk", "old_ln": "", "new_ln": "", "text": line})
-            continue
-
-        if old_rem > 0 or new_rem > 0:
+        if hunk := _HUNK_RE.match(line):
+            old_ln, new_ln = int(hunk[1]), int(hunk[3])
+            old_rem, new_rem = int(hunk[2] or 1), int(hunk[4] or 1)
+            rows.append(("hunk", "", "", line))
+        elif old_rem > 0 or new_rem > 0:
             if line.startswith("-"):
-                rows.append({"kind": "del", "old_ln": old_ln, "new_ln": "", "text": line})
-                old_ln += 1
-                old_rem = max(0, old_rem - 1)
+                rows.append(("del", old_ln, "", line))
+                old_ln, old_rem = old_ln + 1, old_rem - 1
             elif line.startswith("+"):
-                rows.append({"kind": "add", "old_ln": "", "new_ln": new_ln, "text": line})
-                new_ln += 1
-                new_rem = max(0, new_rem - 1)
+                rows.append(("add", "", new_ln, line))
+                new_ln, new_rem = new_ln + 1, new_rem - 1
             elif line.startswith("\\"):
-                rows.append({"kind": "meta", "old_ln": "", "new_ln": "", "text": line})
+                rows.append(("meta", "", "", line))
             else:
-                rows.append({"kind": "ctx", "old_ln": old_ln, "new_ln": new_ln, "text": line})
-                old_ln += 1
-                new_ln += 1
-                old_rem = max(0, old_rem - 1)
-                new_rem = max(0, new_rem - 1)
-            continue
-
-        if line.startswith("-") and not line.startswith("--- "):
-            rows.append({"kind": "del", "old_ln": "", "new_ln": "", "text": line})
+                rows.append(("ctx", old_ln, new_ln, line))
+                old_ln, new_ln = old_ln + 1, new_ln + 1
+                old_rem, new_rem = old_rem - 1, new_rem - 1
+        elif line.startswith("-") and not line.startswith("--- "):
+            rows.append(("del", "", "", line))
         elif line.startswith("+") and not line.startswith("+++ "):
-            rows.append({"kind": "add", "old_ln": "", "new_ln": "", "text": line})
+            rows.append(("add", "", "", line))
         else:
-            rows.append({"kind": "meta", "old_ln": "", "new_ln": "", "text": line})
+            rows.append(("meta", "", "", line))
 
     return rows
 
