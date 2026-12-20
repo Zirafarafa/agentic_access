@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}mpa — sign in{% endblock %}
+{% block content %}
+<form class="box" style="max-width:340px;margin:48px auto;display:flex;flex-direction:column;gap:10px" method="post" action="/login">
+  <strong class="mono">mpa — approval broker</strong>
+  {% if error %}<div style="color:var(--err)">{{ error }}</div>{% endif %}
+  <input type="hidden" name="next" value="{{ next_url }}" />
+  <label style="display:flex;flex-direction:column;gap:4px">Username <input type="text" name="username" autocomplete="username" required autofocus /></label>
+  <label style="display:flex;flex-direction:column;gap:4px">Password <input type="password" name="password" autocomplete="current-password" required /></label>
+  <button type="submit" class="btn btn-approve" style="margin-top:4px">Sign in</button>
+</form>
+{% endblock %}

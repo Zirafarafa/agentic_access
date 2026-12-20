@@ -47,7 +47,7 @@
     <tbody>
       {% for cmd in commands %}
       <tr>
-        <td class="mono muted"><a href="/requests/{{ cmd.id }}?from=history">#{{ cmd.id }} · {{ cmd.token_prefix }}</a></td>
+        <td class="mono muted"><a href="/requests/{{ cmd.id }}?from=history">#{{ cmd.id[:8] }} · {{ cmd.token_prefix }}</a></td>
         <td>{{ cmd.status }}</td>
         <td class="mono">{{ cmd.user }}@{{ cmd.host }}</td>
         <td class="mono"><a href="/requests/{{ cmd.id }}?from=history">{{ cmd.argv | format_argv }}</a></td>

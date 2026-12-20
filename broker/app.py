@@ -2,8 +2,9 @@
 """Central single-use approval broker for agent-elevated-exec."""
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
+from functools import wraps
 import getpass
 import hashlib
 import json
@@ -17,10 +18,11 @@ import threading
 import time
 from typing import Any, NamedTuple
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 
-from flask import Flask, Response, jsonify, redirect, render_template, request
-from flask_httpauth import HTTPBasicAuth
+from flask import Flask, Response, g, jsonify, redirect, render_template, request, session
 from markupsafe import Markup, escape
 from sqlalchemy import (
     CheckConstraint,
@@ -75,6 +77,7 @@ commands = Table(
     "commands",
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("request_uuid", String(32), nullable=False, unique=True),
     Column("token_hash", String(64), nullable=False, unique=True),
     Column("token_prefix", String(12), nullable=False),
     Column("host", String(255), nullable=False),
@@ -108,6 +111,7 @@ command_files = Table(
 
 _COMMAND_COLUMNS = (
     commands.c.id,
+    commands.c.request_uuid,
     commands.c.token_prefix,
     commands.c.host,
     commands.c.target_user,
@@ -130,10 +134,16 @@ HISTORY_STATUSES = tuple(s for s in VALID_STATUSES if s != "pending")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config.update(
+    MAX_CONTENT_LENGTH=2 * 1024 * 1024,
+    SESSION_COOKIE_NAME="mpa_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "").lower() in ("1", "true", "yes"),
+)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
-auth = HTTPBasicAuth(realm="Agent Elevated Exec")
 _engine_lock = threading.Lock()
 _init_lock = threading.Lock()
 _engines: dict[str, Engine] = {}
@@ -239,18 +249,25 @@ def upsert_user(username: str, password_hash: str, grp: str, database_url: str |
             )
 
 
-def authenticate_user(username: str, password: str) -> User | None:
-    """Verify username and password against stored hash."""
+def _lookup_user(username: str) -> tuple[User, str] | None:
     with _get_engine().connect() as conn:
         row = conn.execute(
             select(users.c.username, users.c.password_hash, users.c.grp).where(users.c.username == username)
         ).first()
-    if row is None or not check_password_hash(row.password_hash, password):
+    if row is None:
         return None
-    return User(username=row.username, grp=row.grp)
+    return User(username=row.username, grp=row.grp), row.password_hash
 
 
-def _audit(actor: str, action: str, command_id: int | None, **detail: Any) -> None:
+def authenticate_user(username: str, password: str) -> User | None:
+    """Verify username and password against stored hash."""
+    found = _lookup_user(username)
+    if found is None or not check_password_hash(found[1], password):
+        return None
+    return found[0]
+
+
+def _audit(actor: str, action: str, command_id: str | None, **detail: Any) -> None:
     line = json.dumps(
         {"ts": int(time.time()), "actor": actor, "action": action, "command_id": command_id, **detail}
     )
@@ -274,39 +291,47 @@ def _audit(actor: str, action: str, command_id: int | None, **detail: Any) -> No
         print(f"warning: failed to push audit log to Loki: {exc}", file=sys.stderr)
 
 
-@auth.verify_password
-def _verify_auth(username: str, password: str) -> User | None:
+def _resolve_auth_user() -> User | None:
     auth_header = request.headers.get("Authorization")
-    if auth_header is None:
-        return None
+    if auth_header is not None:
+        ip = request.remote_addr or "unknown"
+        scheme = auth_header.split(None, 1)[0].lower() if auth_header.strip() else ""
+        cred = request.authorization
+        if scheme != "basic" or cred is None or not cred.username:
+            _audit("anonymous", "auth_failed", None, ip=ip, reason="invalid_auth_header" if scheme != "basic" or cred is None else "missing_username")
+            return None
+        user = authenticate_user(cred.username, cred.password or "")
+        if user is None:
+            _audit(cred.username, "auth_failed", None, ip=ip, reason="bad_credentials")
+        return user
 
-    ip = request.remote_addr or "unknown"
-    scheme = auth_header.split(None, 1)[0].lower() if auth_header.strip() else ""
-    if scheme != "basic" or request.authorization is None:
-        actor, reason = "anonymous", "invalid_auth_header"
-    elif not username:
-        actor, reason = "anonymous", "missing_username"
-    else:
-        user = authenticate_user(username, password)
-        if user is not None:
-            return user
-        actor, reason = username, "bad_credentials"
-
-    _audit(actor, "auth_failed", None, ip=ip, reason=reason)
+    sess_username = session.get("user")
+    if isinstance(sess_username, str) and sess_username:
+        found = _lookup_user(sess_username)
+        if found is not None:
+            return found[0]
+        session.clear()
     return None
 
 
-@auth.get_user_roles
-def _get_user_roles(user: User) -> str:
-    return user.grp
+def _require_auth(role: str | None = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            user = _resolve_auth_user()
+            if user is None:
+                if request.method == "GET" and "Authorization" not in request.headers and _prefers_html():
+                    return redirect(f"/login?next={urllib.parse.quote(_safe_redirect_target(request.path))}", code=302)
+                msg = "invalid credentials" if "Authorization" in request.headers else "authentication required"
+                return jsonify(error=msg), 401, {"WWW-Authenticate": 'Basic realm="Agent Elevated Exec"'}
+            if role is not None and user.grp != role:
+                return jsonify(error="admin privileges required"), 403
+            g.user = user
+            return fn(*args, **kwargs)
 
+        return wrapper
 
-@auth.error_handler
-def _auth_error(status: int) -> tuple[Response, int] | tuple[Response, int, dict[str, str]]:
-    if status == 403:
-        return jsonify(error="admin privileges required"), 403
-    msg = "invalid credentials" if "Authorization" in request.headers else "authentication required"
-    return jsonify(error=msg), 401, {"WWW-Authenticate": auth.authenticate_header()}
+    return decorator
 
 
 def _token_hash(token: str) -> str:
@@ -334,7 +359,7 @@ def _serialize(
     files: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     item: dict[str, Any] = {
-        "id": row["id"],
+        "id": row["request_uuid"],
         "token_prefix": row["token_prefix"],
         "host": row["host"],
         "user": row["target_user"],
@@ -539,7 +564,7 @@ def _parse_diff_lines(content: str) -> list[tuple[str, int | str, int | str, str
 
 
 def _safe_redirect_target(raw_next: str | None) -> str:
-    if raw_next in ("/", "/history") or (raw_next is not None and re.fullmatch(r"/requests/\d+", raw_next)):
+    if raw_next in ("/", "/history") or (raw_next is not None and re.fullmatch(r"/requests/[0-9a-f]{32}", raw_next)):
         return raw_next
     return "/"
 
@@ -583,8 +608,36 @@ def _handle_too_large(_exc: RequestEntityTooLarge) -> tuple[Response, int]:
     return jsonify(error="request payload too large"), 413
 
 
+@app.route("/login", methods=("GET", "POST"))
+def login() -> Response | tuple[str, int] | str:
+    next_url = _safe_redirect_target(request.values.get("next"))
+    if request.method == "GET":
+        sess_user = _resolve_auth_user()
+        if sess_user is not None and sess_user.grp == "admins" and "user" in session:
+            return redirect(next_url, code=303)
+        return render_template("login.html", next_url=next_url, error=None)
+
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    user = authenticate_user(username, password) if username else None
+    if user is None:
+        _audit(username or "anonymous", "auth_failed", None, ip=request.remote_addr or "unknown", reason="bad_login")
+        return render_template("login.html", next_url=next_url, error="Invalid username or password"), 401
+    if user.grp != "admins":
+        return render_template("login.html", next_url=next_url, error="Admin privileges required"), 403
+    session.clear()
+    session["user"] = user.username
+    return redirect(next_url, code=303)
+
+
+@app.post("/logout")
+def logout() -> Response:
+    session.clear()
+    return redirect("/login", code=303)
+
+
 @app.get("/")
-@auth.login_required
+@_require_auth(role="admins")
 def dashboard() -> str:
     now = int(time.time())
     stmt = select(*_COMMAND_COLUMNS).where(commands.c.status == "pending").order_by(commands.c.id.desc()).limit(100)
@@ -594,7 +647,7 @@ def dashboard() -> str:
         items = _serialize_ui_rows(conn, conn.execute(stmt).mappings().all())
     return render_template(
         "pending.html",
-        user=auth.current_user(),
+        user=g.user,
         active_tab="pending",
         pending_count=pending_count,
         history_count=history_count,
@@ -603,7 +656,7 @@ def dashboard() -> str:
 
 
 @app.get("/history")
-@auth.login_required
+@_require_auth(role="admins")
 def history() -> str:
     raw_status = request.args.get("status", "").strip()
     filters = {
@@ -645,7 +698,7 @@ def history() -> str:
     }
     return render_template(
         "history.html",
-        user=auth.current_user(),
+        user=g.user,
         active_tab="history",
         pending_count=pending_count,
         history_count=history_count,
@@ -656,17 +709,17 @@ def history() -> str:
     )
 
 
-@app.get("/requests/<int:cmd_id>")
-@auth.login_required
-def request_detail(cmd_id: int) -> tuple[Response, int] | str:
+@app.get("/requests/<req_uuid>")
+@_require_auth(role="admins")
+def request_detail(req_uuid: str) -> tuple[Response, int] | str:
     now = int(time.time())
     with _get_engine().begin() as conn:
         _expire_stale(conn, now)
-        row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.id == cmd_id)).mappings().first()
+        row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.request_uuid == req_uuid)).mappings().first()
         if row is None:
             return jsonify(error="request not found"), 404
         pending_count, history_count = _tab_counts(conn)
-        raw_files = _load_files(conn, cmd_id)
+        raw_files = _load_files(conn, row["id"])
 
     files = [
         {
@@ -681,7 +734,7 @@ def request_detail(cmd_id: int) -> tuple[Response, int] | str:
     cmd = _serialize(row, files=raw_files)
     return render_template(
         "detail.html",
-        user=auth.current_user(),
+        user=g.user,
         active_tab="pending" if cmd["status"] == "pending" else "history",
         pending_count=pending_count,
         history_count=history_count,
@@ -692,7 +745,7 @@ def request_detail(cmd_id: int) -> tuple[Response, int] | str:
 
 
 @app.get("/v1/requests")
-@auth.login_required
+@_require_auth(role="admins")
 def list_requests() -> Response:
     return jsonify(_list_serialized_commands())
 
@@ -708,14 +761,14 @@ def _get_detail_by(where_clause: Any) -> tuple[Response, int] | Response:
     return jsonify(_serialize(row, files=files))
 
 
-@app.get("/v1/requests/<int:cmd_id>")
-@auth.login_required
-def get_request(cmd_id: int) -> tuple[Response, int] | Response:
-    return _get_detail_by(commands.c.id == cmd_id)
+@app.get("/v1/requests/<req_uuid>")
+@_require_auth(role="admins")
+def get_request(req_uuid: str) -> tuple[Response, int] | Response:
+    return _get_detail_by(commands.c.request_uuid == req_uuid)
 
 
 @app.get("/v1/tokens/<token>")
-@auth.login_required
+@_require_auth()
 def get_token_status(token: str) -> tuple[Response, int] | Response:
     if not TOKEN_RE.fullmatch(token):
         return jsonify(error="invalid token format"), 400
@@ -723,7 +776,7 @@ def get_token_status(token: str) -> tuple[Response, int] | Response:
 
 
 @app.post("/v1/requests")
-@auth.login_required
+@_require_auth()
 def create_request() -> tuple[Response, int] | Response:
     if request.mimetype == "application/x-www-form-urlencoded":
         raw_host = request.form.get("host", "")
@@ -774,13 +827,14 @@ def create_request() -> tuple[Response, int] | Response:
         return jsonify(error=file_err), 400
     assert parsed_files is not None
 
-    user = auth.current_user()
-    assert user is not None
+    user: User = g.user
     now = int(time.time())
     token = secrets.token_urlsafe(32)
+    req_uuid = uuid.uuid4().hex
     with _get_engine().begin() as conn:
         res = conn.execute(
             insert(commands).values(
+                request_uuid=req_uuid,
                 token_hash=_token_hash(token),
                 token_prefix=token[:8],
                 host=host,
@@ -806,7 +860,7 @@ def create_request() -> tuple[Response, int] | Response:
     _audit(
         user.username,
         "request",
-        cmd_id,
+        req_uuid,
         host=host,
         user=target_user,
         working_dir=working_dir,
@@ -822,20 +876,23 @@ def create_request() -> tuple[Response, int] | Response:
 
 
 @app.post("/v1/tokens/<token>/withdraw")
-@auth.login_required
+@_require_auth()
 def withdraw_token(token: str) -> tuple[Response, int] | Response:
     if not TOKEN_RE.fullmatch(token):
         return jsonify(error="invalid token format"), 400
 
-    user = auth.current_user()
-    assert user is not None
+    user: User = g.user
     now = int(time.time())
     th = _token_hash(token)
 
     with _get_engine().begin() as conn:
         _expire_stale(conn, now)
         existing = (
-            conn.execute(select(commands.c.id, commands.c.status, commands.c.requested_by, commands.c.host).where(commands.c.token_hash == th).with_for_update())
+            conn.execute(
+                select(commands.c.id, commands.c.request_uuid, commands.c.status, commands.c.requested_by, commands.c.host)
+                .where(commands.c.token_hash == th)
+                .with_for_update()
+            )
             .mappings()
             .first()
         )
@@ -854,17 +911,16 @@ def withdraw_token(token: str) -> tuple[Response, int] | Response:
         row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.id == existing["id"])).mappings().one()
         files = _load_files(conn, existing["id"])
 
-    _audit(user.username, "withdraw", existing["id"], host=existing["host"])
+    _audit(user.username, "withdraw", existing["request_uuid"], host=existing["host"])
     return jsonify(_serialize(row, files=files))
 
 
-@app.post("/v1/requests/<int:cmd_id>/approve", defaults={"action": "approve"})
-@app.post("/v1/requests/<int:cmd_id>/deny", defaults={"action": "deny"})
-@app.post("/v1/requests/<int:cmd_id>/cancel", defaults={"action": "cancel"})
-@auth.login_required(role="admins")
-def decide_request(cmd_id: int, action: str) -> tuple[Response, int] | Response:
-    user = auth.current_user()
-    assert user is not None
+@app.post("/v1/requests/<req_uuid>/approve", defaults={"action": "approve"})
+@app.post("/v1/requests/<req_uuid>/deny", defaults={"action": "deny"})
+@app.post("/v1/requests/<req_uuid>/cancel", defaults={"action": "cancel"})
+@_require_auth(role="admins")
+def decide_request(req_uuid: str, action: str) -> tuple[Response, int] | Response:
+    user: User = g.user
     now = int(time.time())
 
     decision_reason: str | None = None
@@ -890,24 +946,24 @@ def decide_request(cmd_id: int, action: str) -> tuple[Response, int] | Response:
 
     with _get_engine().begin() as conn:
         _expire_stale(conn, now)
-        where_clauses = [commands.c.id == cmd_id, commands.c.status == expected_status]
+        where_clauses = [commands.c.request_uuid == req_uuid, commands.c.status == expected_status]
         if action == "cancel":
             where_clauses.append(commands.c.used_at.is_(None))
         res = conn.execute(update(commands).where(*where_clauses).values(**values))
         if res.rowcount != 1:
-            existing = conn.execute(select(commands.c.status).where(commands.c.id == cmd_id)).mappings().first()
+            existing = conn.execute(select(commands.c.status).where(commands.c.request_uuid == req_uuid)).mappings().first()
             if existing is None:
                 return jsonify(error="request not found"), 404
             return jsonify(error=f"request is already {existing['status']}"), 409
-        row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.id == cmd_id)).mappings().one()
-        files = _load_files(conn, cmd_id)
+        row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.request_uuid == req_uuid)).mappings().one()
+        files = _load_files(conn, row["id"])
 
     detail: dict[str, Any] = {"host": row["host"]}
     if action == "approve":
         detail["approved_expires_at"] = row["approved_expires_at"]
     if decision_reason is not None:
         detail["reason"] = decision_reason
-    _audit(user.username, action, cmd_id, **detail)
+    _audit(user.username, action, row["request_uuid"], **detail)
 
     if _prefers_html():
         target = _safe_redirect_target(request.form.get("next")) if request.mimetype == "application/x-www-form-urlencoded" else "/"
@@ -943,11 +999,11 @@ def consume_token() -> tuple[Response, int] | Response:
     now = int(time.time())
     th = _token_hash(token)
     actor = f"host:{host}"
-    deny_cmd_id: int | None = None
+    deny_cmd_id: str | None = None
     deny_reason = "unknown_token"
     deny_extra: dict[str, Any] = {}
     consumed_payload: dict[str, Any] | None = None
-    consumed_id: int | None = None
+    consumed_uuid: str | None = None
 
     with _get_engine().begin() as conn:
         _expire_stale(conn, now)
@@ -955,6 +1011,7 @@ def consume_token() -> tuple[Response, int] | Response:
             conn.execute(
                 select(
                     commands.c.id,
+                    commands.c.request_uuid,
                     commands.c.host,
                     commands.c.target_user,
                     commands.c.working_dir,
@@ -969,7 +1026,7 @@ def consume_token() -> tuple[Response, int] | Response:
             .first()
         )
         if row is not None:
-            deny_cmd_id = row["id"]
+            deny_cmd_id = row["request_uuid"]
             if row["status"] != "approved":
                 deny_reason = row["status"]
             elif row["used_at"] is not None:
@@ -984,7 +1041,7 @@ def consume_token() -> tuple[Response, int] | Response:
                     .values(status="consumed", used_at=now)
                 )
                 if res.rowcount == 1:
-                    consumed_id = row["id"]
+                    consumed_uuid = row["request_uuid"]
                     consumed_payload = {
                         "argv": json.loads(row["argv_json"]),
                         "user": row["target_user"],
@@ -994,11 +1051,11 @@ def consume_token() -> tuple[Response, int] | Response:
                 else:
                     deny_reason = "consumed"
 
-    if consumed_payload is not None and consumed_id is not None:
+    if consumed_payload is not None and consumed_uuid is not None:
         _audit(
             actor,
             "consume",
-            consumed_id,
+            consumed_uuid,
             host=host,
             user=consumed_payload["user"],
             working_dir=consumed_payload["working_dir"],
@@ -1027,7 +1084,7 @@ def complete_command() -> tuple[Response, int] | Response:
         return jsonify(error="duration_ms must be a non-negative 32-bit signed integer"), 400
 
     th = _token_hash(token)
-    cmd_id: int | None = None
+    completed: Any = None
     with _get_engine().begin() as conn:
         res = conn.execute(
             update(commands)
@@ -1040,13 +1097,15 @@ def complete_command() -> tuple[Response, int] | Response:
             .values(status="completed", exit_code=exit_code, duration_ms=duration_ms)
         )
         if res.rowcount == 1:
-            cmd_id = conn.execute(select(commands.c.id).where(commands.c.token_hash == th)).scalar_one()
+            completed = conn.execute(
+                select(commands.c.id, commands.c.request_uuid).where(commands.c.token_hash == th)
+            ).one()
 
-    if cmd_id is None:
+    if completed is None:
         return jsonify(error="token invalid, unconsumed, already completed, or host mismatch"), 403
 
-    _audit(f"host:{host}", "complete", cmd_id, host=host, exit_code=exit_code, duration_ms=duration_ms)
-    return jsonify(id=cmd_id), 200
+    _audit(f"host:{host}", "complete", completed.request_uuid, host=host, exit_code=exit_code, duration_ms=duration_ms)
+    return jsonify(id=completed.request_uuid), 200
 
 
 def main(argv: list[str] | None = None) -> int:
