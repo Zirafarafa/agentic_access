@@ -35,7 +35,7 @@
   <table>
     <thead>
       <tr>
-        <th>Token</th>
+        <th>Request</th>
         <th>Status</th>
         <th>Target</th>
         <th>Command</th>
@@ -47,7 +47,7 @@
     <tbody>
       {% for cmd in commands %}
       <tr>
-        <td class="mono muted"><a href="/requests/{{ cmd.id }}?from=history">#{{ cmd.id[:8] }} · {{ cmd.token_prefix }}</a></td>
+        <td class="mono muted"><a href="/requests/{{ cmd.id }}?from=history" title="{{ cmd.id }}">{{ cmd.id[:8] }}</a></td>
         <td>{{ cmd.status }}</td>
         <td class="mono">{{ cmd.user }}@{{ cmd.host }}</td>
         <td class="mono"><a href="/requests/{{ cmd.id }}?from=history">{{ cmd.argv | format_argv }}</a></td>

@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block title %}mpa — #{{ cmd.id[:8] }} ({{ cmd.status }}){% endblock %}
+{% block title %}mpa — {{ cmd.id[:8] }} ({{ cmd.status }}){% endblock %}
 {% block content %}
 <div class="row" style="justify-content:space-between;margin-bottom:12px">
   <div class="row">
     <a href="{{ back_url }}" class="btn">← Back</a>
-    <strong class="mono">#{{ cmd.id[:8] }} · {{ cmd.token_prefix }}</strong>
+    <strong class="mono">{{ cmd.id }}</strong>
     <span>({{ cmd.status }})</span>
   </div>
   <span class="muted">{{ cmd.requested_by }} · {{ cmd.created_at | fmt_ts }}</span>
