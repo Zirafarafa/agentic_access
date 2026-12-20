@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}mpa — #{{ cmd.id }} ({{ cmd.status }}){% endblock %}
+{% block content %}
+<section>
+  <div class="detail-bar">
+    <a href="{{ back_url }}" class="btn">← Back</a>
+    <span class="muted num">{{ cmd.requested_by }} · {{ cmd.created_at | fmt_ts }}</span>
+  </div>
+
+  <div class="detail-title">
+    <span class="mono" style="font-size:15px;font-weight:700;">#{{ cmd.id }} · {{ cmd.token_prefix }}</span>
+    <span class="status"><span class="dot dot-{{ cmd.status }}"></span>{{ cmd.status }}</span>
+    <span class="muted num">
+      {% if cmd.approved_expires_at %}Execution deadline: {{ cmd.approved_expires_at | fmt_ts }}
+      {% else %}Pending deadline: {{ cmd.pending_expires_at | fmt_ts }}{% endif %}
+    </span>
+  </div>
+
+  <table class="kv-table">
+    <tbody>
+      <tr><th>Target</th><td class="mono">{{ cmd.user }}@{{ cmd.host }}</td></tr>
+      <tr><th>Working Dir</th><td class="mono">{{ cmd.working_dir or '$TMPDIR (staged files directory)' }}</td></tr>
+      <tr><th>Reason</th><td>{{ cmd.reason }}</td></tr>
+      <tr>
+        <th>Decided</th>
+        <td class="num">
+          {% if cmd.decided_by %}{{ cmd.decided_by }} @ {{ cmd.decided_at | fmt_ts }}{% if cmd.decision_reason %} — {{ cmd.decision_reason }}{% endif %}
+          {% else %}—{% endif %}
+        </td>
+      </tr>
+      <tr><th>Used At</th><td class="num">{{ cmd.used_at | fmt_ts }}</td></tr>
+      <tr>
+        <th>Outcome</th>
+        <td class="mono num">
+          {% if cmd.exit_code is not none %}rc={{ cmd.exit_code }} ({{ cmd.duration_ms }}ms)
+          {% else %}—{% endif %}
+        </td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="cmd-block mono">{{ cmd.argv | format_argv }}</div>
+
+  {% if user.grp == 'admins' and cmd.status == 'pending' %}
+  <div class="decision-strip">
+    <form method="post" action="/v1/requests/{{ cmd.id }}/approve">
+      <input type="hidden" name="next" value="/requests/{{ cmd.id }}" />
+      <button type="submit" class="btn btn-approve">Approve (30m)</button>
+    </form>
+    <form class="deny-form" method="post" action="/v1/requests/{{ cmd.id }}/deny">
+      <input type="hidden" name="next" value="/requests/{{ cmd.id }}" />
+      <input type="text" name="reason" placeholder="Reason for denial..." required />
+      <button type="submit" class="btn btn-danger">Deny</button>
+    </form>
+  </div>
+  {% elif user.grp == 'admins' and cmd.status == 'approved' %}
+  <div class="decision-strip" style="justify-content:space-between;">
+    <span class="muted num">Approved and unused · expires {{ cmd.approved_expires_at | fmt_ts }}</span>
+    <form method="post" action="/v1/requests/{{ cmd.id }}/cancel">
+      <input type="hidden" name="next" value="/requests/{{ cmd.id }}" />
+      <button type="submit" class="btn btn-danger">Cancel Token</button>
+    </form>
+  </div>
+  {% endif %}
+
+  <div class="files-wrap">
+    <div class="muted" style="font-weight:600;">Attached files ({{ files | length }})</div>
+    {% for file in files %}
+    <div class="file-block">
+      <div class="file-header">
+        <strong class="mono">{{ file.name }}</strong>
+        <span class="muted num">{{ 'diff' if file.is_diff else 'text' }} · {{ file.line_count }} lines</span>
+      </div>
+      <div class="file-scroll">
+        {% if file.is_diff %}
+        <table class="diff-table">
+          <tbody>
+            {% for row in file.diff_rows %}
+            <tr class="diff-row-{{ row.kind }}">
+              <td class="diff-ln">{{ row.old_ln }}</td>
+              <td class="diff-ln">{{ row.new_ln }}</td>
+              <td>{{ row.text }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        {% else %}
+        <pre class="plain-pre mono">{{ file.content }}</pre>
+        {% endif %}
+      </div>
+    </div>
+    {% else %}
+    <div class="empty-msg">No attached files.</div>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}

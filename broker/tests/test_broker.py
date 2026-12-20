@@ -142,6 +142,8 @@ class BrokerTest(unittest.TestCase):
         fake_tok = "A" * 43
         for method, path in (
             ("GET", "/"),
+            ("GET", "/history"),
+            ("GET", "/requests/1"),
             ("GET", "/v1/requests"),
             ("POST", "/v1/requests"),
             ("GET", "/v1/requests/1"),
@@ -406,7 +408,7 @@ class BrokerTest(unittest.TestCase):
             {
                 "host": "host-a",
                 "user": "root",
-                "argv": "systemctl status 'docker'",
+                "argv": "systemctl status $TMPDIR/unit.service",
                 "reason": "<script>alert(1)</script>",
             }
         ).encode("utf-8")
@@ -423,12 +425,15 @@ class BrokerTest(unittest.TestCase):
         token2 = str(req2["token"])
         self.req_json("POST", f"/v1/requests/{req2['id']}/approve", auth=ADMIN)
 
+        # Pending tab shows only pending requests, highlights $TMPDIR safely, and hides tokens.
         st, _, raw_admin = self.req("GET", "/", auth=ADMIN)
         admin_html = raw_admin.decode("utf-8")
         self.assertEqual(st, 200)
         self.assertIn("/v1/requests/1/approve", admin_html)
-        self.assertIn("/v1/requests/1/deny", admin_html)
-        self.assertIn(f"/v1/requests/{req2['id']}/cancel", admin_html)
+        self.assertIn("/requests/1", admin_html)
+        self.assertIn('<span class="tmpdir-mark">$TMPDIR</span>', admin_html)
+        self.assertNotIn("approved check", admin_html)
+        self.assertNotIn(f"/v1/requests/{req2['id']}/cancel", admin_html)
         self.assertNotIn("<script>alert(1)</script>", admin_html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", admin_html)
         self.assertNotIn(token2, admin_html)
@@ -438,7 +443,120 @@ class BrokerTest(unittest.TestCase):
         self.assertNotIn("/approve", agent_html)
         self.assertNotIn("/deny", agent_html)
         self.assertNotIn("/cancel", agent_html)
+        self.assertIn("/requests/1", agent_html)
         self.assertNotIn(token2, agent_html)
+
+        # Detail view on pending & approved requests checks RBAC, next-redirect safety, and cancel strip.
+        st, _, raw_detail1 = self.req("GET", "/requests/1", auth=ADMIN)
+        detail1 = raw_detail1.decode("utf-8")
+        self.assertEqual(st, 200)
+        self.assertIn("/v1/requests/1/approve", detail1)
+        self.assertIn("/v1/requests/1/deny", detail1)
+        self.assertNotIn("<script>alert(1)</script>", detail1)
+
+        _, _, raw_detail2_admin = self.req("GET", f"/requests/{req2['id']}?from=history", auth=ADMIN)
+        detail2_admin = raw_detail2_admin.decode("utf-8")
+        self.assertIn('href="/history"', detail2_admin)
+        self.assertIn(f"/v1/requests/{req2['id']}/cancel", detail2_admin)
+        self.assertNotIn(token2, detail2_admin)
+
+        _, _, raw_detail2_agent = self.req("GET", f"/requests/{req2['id']}", auth=AGENT)
+        detail2_agent = raw_detail2_agent.decode("utf-8")
+        self.assertNotIn("/cancel", detail2_agent)
+        self.assertNotIn(token2, detail2_agent)
+
+        self.assertEqual(self.req("GET", "/requests/9999", auth=ADMIN)[0], 404)
+
+    def test_history_filtering_detail_diff_and_next_redirect(self) -> None:
+        diff_content = (
+            "--- a/etc/conf\n"
+            "+++ b/etc/conf\n"
+            "@@ -10,2 +10,2 @@\n"
+            "-old_val=1\n"
+            "+new_val=<script>xss</script>\n"
+            " unchanged=true\n"
+        )
+        req_patch = self._submit(
+            host="snark",
+            user="deploy",
+            working_dir="/srv/app",
+            argv=["patch", "-p1", "-i", "$TMPDIR/change.diff"],
+            reason="apply config patch",
+            files=[
+                {"name": "change.diff", "content": diff_content},
+                {"name": "notes.txt", "content": "<b>raw text</b>\nline 2\n"},
+            ],
+            auth=AGENT,
+        )
+        tok_patch = str(req_patch["token"])
+
+        req_denied = self._submit(
+            host="ceph",
+            user="root",
+            argv=["rm", "-rf", "/var/tmp/x"],
+            reason="cleanup tmp",
+            auth=AGENT2,
+        )
+
+        # Form approve honors safe relative next=/requests/<id>, rejects external next.
+        st, hdrs, _ = self.req(
+            "POST",
+            f"/v1/requests/{req_patch['id']}/approve",
+            data=urllib.parse.urlencode({"next": f"/requests/{req_patch['id']}"}).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"},
+            auth=ADMIN,
+        )
+        self.assertEqual((st, hdrs.get("location")), (303, f"/requests/{req_patch['id']}"))
+
+        st, hdrs, _ = self.req(
+            "POST",
+            f"/v1/requests/{req_denied['id']}/deny",
+            data=urllib.parse.urlencode({"reason": "nope", "next": "https://evil.example/phish"}).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"},
+            auth=ADMIN,
+        )
+        self.assertEqual((st, hdrs.get("location")), (303, "/"))
+
+        # Complete first request so history holds both completed (snark/deploy/bob) and denied (ceph/root/carol).
+        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": tok_patch, "host": "snark"})[0], 200)
+        self.assertEqual(
+            self.req_json("POST", "/v1/complete", {"token": tok_patch, "host": "snark", "exit_code": 0, "duration_ms": 88})[0],
+            200,
+        )
+
+        # Detail view renders line-numbered diff and verbatim escaped text attachment.
+        st, _, raw_detail = self.req("GET", f"/requests/{req_patch['id']}?from=history", auth=ADMIN)
+        detail_html = raw_detail.decode("utf-8")
+        self.assertEqual(st, 200)
+        self.assertIn("change.diff", detail_html)
+        self.assertIn("notes.txt", detail_html)
+        self.assertIn('diff-row-del', detail_html)
+        self.assertIn('diff-row-add', detail_html)
+        self.assertIn('<td class="diff-ln">10</td>', detail_html)
+        self.assertIn("&lt;script&gt;xss&lt;/script&gt;", detail_html)
+        self.assertIn("&lt;b&gt;raw text&lt;/b&gt;", detail_html)
+        self.assertNotIn("<script>xss</script>", detail_html)
+        self.assertIn("rc=0 (88ms)", detail_html)
+        self.assertNotIn(tok_patch, detail_html)
+
+        # History column filters work individually, combined, and escape LIKE wildcards in q.
+        st, _, raw_hist_all = self.req("GET", "/history", auth=AGENT)
+        hist_all = raw_hist_all.decode("utf-8")
+        self.assertEqual(st, 200)
+        self.assertIn(f"#{req_patch['id']}", hist_all)
+        self.assertIn(f"#{req_denied['id']}", hist_all)
+
+        _, _, raw_filtered = self.req(
+            "GET",
+            "/history?status=completed&host=snark&user=deploy&requester=bob-agent&q=change.diff",
+            auth=ADMIN,
+        )
+        filtered = raw_filtered.decode("utf-8")
+        self.assertIn(f"#{req_patch['id']}", filtered)
+        self.assertNotIn(f"#{req_denied['id']}", filtered)
+
+        _, _, raw_wild = self.req("GET", "/history?q=%25", auth=ADMIN)
+        self.assertIn("No matching requests.", raw_wild.decode("utf-8"))
 
     def test_cli_add_user_and_audit_log(self) -> None:
         env = dict(os.environ, DATABASE_URL=self.db_url)

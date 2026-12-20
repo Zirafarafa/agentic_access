@@ -19,8 +19,9 @@ from typing import Any, NamedTuple
 import urllib.error
 import urllib.request
 
-from flask import Flask, Response, jsonify, redirect, render_template_string, request
+from flask import Flask, Response, jsonify, redirect, render_template, request
 from flask_httpauth import HTTPBasicAuth
+from markupsafe import Markup, escape
 from sqlalchemy import (
     CheckConstraint,
     Column,
@@ -125,139 +126,8 @@ _COMMAND_COLUMNS = (
     commands.c.exit_code,
     commands.c.duration_ms,
 )
-
-DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Elevated Exec Broker</title>
-<style>
-*,*::before,*::after{box-sizing:border-box}
-body{font-family:system-ui,sans-serif;margin:1rem;background:#f8f9fa;color:#1a1a1a;line-height:1.4}
-h1{font-size:1.35rem;margin:0 0 .35rem}
-h2{font-size:1.1rem;margin:1.25rem 0 .6rem}
-form.submit{background:#fff;border:1px solid #ddd;border-radius:6px;padding:.75rem;margin-bottom:1rem;display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}
-form.submit label{display:flex;flex-direction:column;font-size:.85rem;gap:.2rem;flex:1 1 11rem}
-input,button{padding:.5rem .65rem;border:1px solid #bbb;border-radius:4px;font-size:.95rem}
-button{cursor:pointer;font-weight:600}
-button.approve{background:#1e7e34;border-color:#1e7e34;color:#fff}
-button.deny{background:#c82333;border-color:#c82333;color:#fff}
-.pending-list{display:grid;gap:.75rem}
-.card{background:#fff9db;border:1px solid #e6d37a;border-left:4px solid #d39e00;border-radius:6px;padding:.85rem}
-.card-head{display:flex;justify-content:space-between;gap:.5rem;font-size:.85rem;color:#555;margin-bottom:.4rem;flex-wrap:wrap}
-.card-cmd{background:#fff;border:1px solid #e9ecef;border-radius:4px;padding:.5rem .6rem;margin:.4rem 0;overflow-wrap:anywhere}
-.card-meta{font-size:.88rem;margin:.25rem 0}
-.card-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.75rem;align-items:stretch}
-.card-actions form{display:flex;gap:.4rem;flex-wrap:wrap}
-.card-actions form.deny-form{flex:1 1 16rem}
-.card-actions form.deny-form input{flex:1 1 10rem;min-width:0}
-table{width:100%;border-collapse:collapse;background:#fff;font-size:.88rem}
-th,td{border:1px solid #ddd;padding:.45rem .55rem;text-align:left;vertical-align:top}
-th{background:#f1f3f5}
-tr.status-approved,tr.status-completed{background:#f3faf4}
-tr.status-denied,tr.status-cancelled,tr.status-withdrawn,tr.status-expired{background:#fdf3f4}
-code{word-break:break-word}
-.empty{background:#fff;border:1px solid #ddd;border-radius:6px;padding:.75rem;color:#555}
-@media (max-width:760px){
-  body{margin:.65rem}
-  form.submit{flex-direction:column;align-items:stretch}
-  form.submit label{flex:none}
-  .card-actions{flex-direction:column}
-  .card-actions form,.card-actions button{width:100%}
-  .card-actions form.deny-form{flex-direction:column}
-  table,thead,tbody,tr,td{display:block;width:100%}
-  thead{display:none}
-  table{background:transparent}
-  tbody tr{background:#fff;border:1px solid #ddd;border-radius:6px;margin-bottom:.75rem;padding:.4rem .6rem}
-  tbody td{border:none;border-bottom:1px solid #eee;padding:.35rem 0;display:flex;gap:.5rem;justify-content:space-between;overflow-wrap:anywhere}
-  tbody td:last-child{border-bottom:none}
-  tbody td::before{content:attr(data-label);font-weight:600;color:#555;flex:0 0 6.5rem}
-}
-</style>
-</head>
-<body>
-<h1>Elevated Exec Approval Broker</h1>
-<p>Signed in as <strong>{{ user.username }}</strong> ({{ user.grp }})</p>
-<form class="submit" method="post" action="/v1/requests">
-  <label>Host<input type="text" name="host" required></label>
-  <label>User<input type="text" name="user" value="root" required></label>
-  <label>Working Dir<input type="text" name="working_dir" placeholder="optional"></label>
-  <label>Argv<input type="text" name="argv" required></label>
-  <label>Reason<input type="text" name="reason" required></label>
-  <button type="submit">Submit Request</button>
-</form>
-{% set pending_cmds = commands | selectattr("status", "equalto", "pending") | list %}
-{% set history_cmds = commands | rejectattr("status", "equalto", "pending") | list %}
-<h2>Pending Requests ({{ pending_cmds | length }})</h2>
-{% if pending_cmds %}
-<div class="pending-list">
-  {% for cmd in pending_cmds %}
-  <div class="card">
-    <div class="card-head">
-      <span><strong>#{{ cmd.id }}</strong> ({{ cmd.token_prefix }}) <code>{{ cmd.user }}@{{ cmd.host }}</code></span>
-      <span>by {{ cmd.requested_by }} · {{ cmd.created_at | fmt_ts }} · expires {{ cmd.pending_expires_at | fmt_ts }}</span>
-    </div>
-    <div class="card-cmd"><code>{{ cmd.argv | tojson }}</code>{% if cmd.working_dir %} in <code>{{ cmd.working_dir }}</code>{% endif %}</div>
-    <div class="card-meta"><strong>Reason:</strong> {{ cmd.reason }} · <strong>Files:</strong> {{ cmd.file_count }}</div>
-    {% if user.grp == 'admins' %}
-    <div class="card-actions">
-      <form method="post" action="/v1/requests/{{ cmd.id }}/approve"><button type="submit" class="approve">Approve</button></form>
-      <form class="deny-form" method="post" action="/v1/requests/{{ cmd.id }}/deny"><input type="text" name="reason" placeholder="Deny reason (required)" required><button type="submit" class="deny">Deny</button></form>
-    </div>
-    {% endif %}
-  </div>
-  {% endfor %}
-</div>
-{% else %}
-<p class="empty">No pending requests.</p>
-{% endif %}
-<h2>History ({{ history_cmds | length }})</h2>
-{% if history_cmds %}
-<table>
-  <thead>
-    <tr>
-      <th>ID</th><th>Token</th><th>Status</th><th>Target</th><th>Working Dir</th><th>Argv</th><th>Files</th><th>Reason</th>
-      <th>Requested By</th><th>Created</th><th>Decided</th><th>Expires At</th><th>Used At</th><th>Outcome</th><th>Action</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for cmd in history_cmds %}
-    <tr class="status-{{ cmd.status }}">
-      <td data-label="ID">{{ cmd.id }}</td>
-      <td data-label="Token"><code>{{ cmd.token_prefix }}</code></td>
-      <td data-label="Status">{{ cmd.status }}</td>
-      <td data-label="Target"><code>{{ cmd.user }}@{{ cmd.host }}</code></td>
-      <td data-label="Working Dir"><code>{{ cmd.working_dir or '$TMPDIR' }}</code></td>
-      <td data-label="Argv"><code>{{ cmd.argv | tojson }}</code></td>
-      <td data-label="Files">{{ cmd.file_count }}</td>
-      <td data-label="Reason">{{ cmd.reason }}</td>
-      <td data-label="Requested By">{{ cmd.requested_by }}</td>
-      <td data-label="Created">{{ cmd.created_at | fmt_ts }}</td>
-      <td data-label="Decided">{{ (cmd.decided_by ~ ' @ ' ~ (cmd.decided_at | fmt_ts)) if cmd.decided_by else '-' }}{% if cmd.decision_reason %} — {{ cmd.decision_reason }}{% endif %}</td>
-      <td data-label="Expires At">{{ (cmd.approved_expires_at or cmd.pending_expires_at) | fmt_ts }}</td>
-      <td data-label="Used At">{{ cmd.used_at | fmt_ts }}</td>
-      <td data-label="Outcome">{{ ('exit ' ~ cmd.exit_code ~ ' · ' ~ cmd.duration_ms ~ 'ms') if (cmd.exit_code is not none and cmd.duration_ms is not none) else '—' }}</td>
-      <td data-label="Action">{% if user.grp == 'admins' and cmd.status == 'approved' %}<form method="post" action="/v1/requests/{{ cmd.id }}/cancel"><button type="submit" class="deny">Cancel</button></form>{% else %}-{% endif %}</td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
-{% else %}
-<p class="empty">No historical requests yet.</p>
-{% endif %}
-<script>
-setInterval(() => {
-  const active = document.activeElement;
-  if (active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return;
-  for (const el of document.querySelectorAll('input')) {
-    if (el.value !== '') return;
-  }
-  location.reload();
-}, 10000);
-</script>
-</body>
-</html>"""
+HISTORY_STATUSES = tuple(s for s in VALID_STATUSES if s != "pending")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
@@ -280,6 +150,12 @@ def _fmt_ts(ts: int | None) -> str:
     if ts is None:
         return "-"
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+@app.template_filter("format_argv")
+def _format_argv(argv: Sequence[str]) -> Markup:
+    escaped = str(escape(shlex.join(argv)))
+    return Markup(escaped.replace("$TMPDIR", '<span class="tmpdir-mark">$TMPDIR</span>'))
 
 
 def _get_database_url(database_url: str | None = None) -> str:
@@ -583,15 +459,20 @@ def _parse_reason_from_request() -> tuple[str | None, tuple[Response, int] | Non
     return raw_reason.strip(), None
 
 
-def _load_file_counts(conn: Any, command_ids: Sequence[int]) -> dict[int, int]:
+def _load_file_meta(conn: Any, command_ids: Sequence[int]) -> dict[int, tuple[int, bool]]:
     if not command_ids:
         return {}
     rows = conn.execute(
-        select(command_files.c.command_id, func.count().label("cnt"))
+        select(command_files.c.command_id, command_files.c.filename)
         .where(command_files.c.command_id.in_(command_ids))
-        .group_by(command_files.c.command_id)
     ).all()
-    return {row.command_id: int(row.cnt) for row in rows}
+    counts: dict[int, int] = {}
+    has_diff: dict[int, bool] = {}
+    for cmd_id, filename in rows:
+        counts[cmd_id] = counts.get(cmd_id, 0) + 1
+        if filename.endswith(".diff"):
+            has_diff[cmd_id] = True
+    return {cmd_id: (cnt, has_diff.get(cmd_id, False)) for cmd_id, cnt in counts.items()}
 
 
 def _load_files(conn: Any, command_id: int) -> list[dict[str, str]]:
@@ -601,6 +482,78 @@ def _load_files(conn: Any, command_id: int) -> list[dict[str, str]]:
         .order_by(command_files.c.id.asc())
     ).all()
     return [{"name": row.filename, "content": row.content} for row in rows]
+
+
+def _tab_counts(conn: Any) -> tuple[int, int]:
+    row = conn.execute(
+        select(
+            func.count().label("total"),
+            func.coalesce(func.sum(case((commands.c.status == "pending", 1), else_=0)), 0).label("pending"),
+        )
+    ).one()
+    pending = int(row.pending or 0)
+    total = int(row.total or 0)
+    return pending, total - pending
+
+
+def _serialize_ui_rows(conn: Any, rows: Sequence[RowMapping]) -> list[dict[str, Any]]:
+    meta = _load_file_meta(conn, [r["id"] for r in rows])
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        cnt, has_diff = meta.get(row["id"], (0, False))
+        items.append({**_serialize(row, file_count=cnt), "has_diff": has_diff})
+    return items
+
+
+def _parse_diff_lines(content: str) -> list[dict[str, Any]]:
+    """Parse unified diff text into line-numbered display rows."""
+    rows: list[dict[str, Any]] = []
+    old_ln, new_ln = 0, 0
+    old_rem, new_rem = 0, 0
+
+    for line in content.splitlines():
+        hunk = _HUNK_RE.match(line)
+        if hunk:
+            old_ln = int(hunk.group(1))
+            old_rem = int(hunk.group(2)) if hunk.group(2) is not None else 1
+            new_ln = int(hunk.group(3))
+            new_rem = int(hunk.group(4)) if hunk.group(4) is not None else 1
+            rows.append({"kind": "hunk", "old_ln": "", "new_ln": "", "text": line})
+            continue
+
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith("-"):
+                rows.append({"kind": "del", "old_ln": old_ln, "new_ln": "", "text": line})
+                old_ln += 1
+                old_rem = max(0, old_rem - 1)
+            elif line.startswith("+"):
+                rows.append({"kind": "add", "old_ln": "", "new_ln": new_ln, "text": line})
+                new_ln += 1
+                new_rem = max(0, new_rem - 1)
+            elif line.startswith("\\"):
+                rows.append({"kind": "meta", "old_ln": "", "new_ln": "", "text": line})
+            else:
+                rows.append({"kind": "ctx", "old_ln": old_ln, "new_ln": new_ln, "text": line})
+                old_ln += 1
+                new_ln += 1
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+            continue
+
+        if line.startswith("-") and not line.startswith("--- "):
+            rows.append({"kind": "del", "old_ln": "", "new_ln": "", "text": line})
+        elif line.startswith("+") and not line.startswith("+++ "):
+            rows.append({"kind": "add", "old_ln": "", "new_ln": "", "text": line})
+        else:
+            rows.append({"kind": "meta", "old_ln": "", "new_ln": "", "text": line})
+
+    return rows
+
+
+def _safe_redirect_target(raw_next: str | None) -> str:
+    if raw_next in ("/", "/history") or (raw_next is not None and re.fullmatch(r"/requests/\d+", raw_next)):
+        return raw_next
+    return "/"
 
 
 def _list_serialized_commands() -> list[dict[str, Any]]:
@@ -613,8 +566,8 @@ def _list_serialized_commands() -> list[dict[str, Any]]:
     with _get_engine().begin() as conn:
         _expire_stale(conn, now)
         rows = conn.execute(stmt).mappings().all()
-        counts = _load_file_counts(conn, [r["id"] for r in rows])
-    return [_serialize(r, file_count=counts.get(r["id"], 0)) for r in rows]
+        meta = _load_file_meta(conn, [r["id"] for r in rows])
+    return [_serialize(r, file_count=meta.get(r["id"], (0, False))[0]) for r in rows]
 
 
 @app.before_request
@@ -645,7 +598,109 @@ def _handle_too_large(_exc: RequestEntityTooLarge) -> tuple[Response, int]:
 @app.get("/")
 @auth.login_required
 def dashboard() -> str:
-    return render_template_string(DASHBOARD_HTML, user=auth.current_user(), commands=_list_serialized_commands())
+    now = int(time.time())
+    stmt = select(*_COMMAND_COLUMNS).where(commands.c.status == "pending").order_by(commands.c.id.desc()).limit(100)
+    with _get_engine().begin() as conn:
+        _expire_stale(conn, now)
+        pending_count, history_count = _tab_counts(conn)
+        items = _serialize_ui_rows(conn, conn.execute(stmt).mappings().all())
+    return render_template(
+        "pending.html",
+        user=auth.current_user(),
+        active_tab="pending",
+        pending_count=pending_count,
+        history_count=history_count,
+        commands=items,
+    )
+
+
+@app.get("/history")
+@auth.login_required
+def history() -> str:
+    raw_status = request.args.get("status", "").strip()
+    filters = {
+        "status": raw_status if raw_status in HISTORY_STATUSES else "",
+        "host": request.args.get("host", "").strip(),
+        "user": request.args.get("user", "").strip(),
+        "requester": request.args.get("requester", "").strip(),
+        "q": request.args.get("q", "").strip(),
+    }
+
+    now = int(time.time())
+    stmt = select(*_COMMAND_COLUMNS).where(commands.c.status != "pending")
+    if filters["status"]:
+        stmt = stmt.where(commands.c.status == filters["status"])
+    if filters["host"]:
+        stmt = stmt.where(commands.c.host == filters["host"])
+    if filters["user"]:
+        stmt = stmt.where(commands.c.target_user == filters["user"])
+    if filters["requester"]:
+        stmt = stmt.where(commands.c.requested_by == filters["requester"])
+    if filters["q"]:
+        stmt = stmt.where(commands.c.argv_json.contains(filters["q"], autoescape=True))
+    stmt = stmt.order_by(commands.c.id.desc()).limit(100)
+
+    with _get_engine().begin() as conn:
+        _expire_stale(conn, now)
+        pending_count, history_count = _tab_counts(conn)
+        opt_rows = conn.execute(
+            select(commands.c.host, commands.c.target_user, commands.c.requested_by)
+            .where(commands.c.status != "pending")
+            .distinct()
+        ).all()
+        items = _serialize_ui_rows(conn, conn.execute(stmt).mappings().all())
+
+    options = {
+        "hosts": sorted({r.host for r in opt_rows}),
+        "users": sorted({r.target_user for r in opt_rows}),
+        "requesters": sorted({r.requested_by for r in opt_rows}),
+    }
+    return render_template(
+        "history.html",
+        user=auth.current_user(),
+        active_tab="history",
+        pending_count=pending_count,
+        history_count=history_count,
+        history_statuses=HISTORY_STATUSES,
+        filters=filters,
+        options=options,
+        commands=items,
+    )
+
+
+@app.get("/requests/<int:cmd_id>")
+@auth.login_required
+def request_detail(cmd_id: int) -> tuple[Response, int] | str:
+    now = int(time.time())
+    with _get_engine().begin() as conn:
+        _expire_stale(conn, now)
+        row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.id == cmd_id)).mappings().first()
+        if row is None:
+            return jsonify(error="request not found"), 404
+        pending_count, history_count = _tab_counts(conn)
+        raw_files = _load_files(conn, cmd_id)
+
+    files = [
+        {
+            "name": f["name"],
+            "content": f["content"],
+            "is_diff": f["name"].endswith(".diff"),
+            "line_count": len(f["content"].splitlines()) if f["content"] else 0,
+            "diff_rows": _parse_diff_lines(f["content"]) if f["name"].endswith(".diff") else [],
+        }
+        for f in raw_files
+    ]
+    cmd = _serialize(row, files=raw_files)
+    return render_template(
+        "detail.html",
+        user=auth.current_user(),
+        active_tab="pending" if cmd["status"] == "pending" else "history",
+        pending_count=pending_count,
+        history_count=history_count,
+        back_url="/history" if request.args.get("from") == "history" else "/",
+        cmd=cmd,
+        files=files,
+    )
 
 
 @app.get("/v1/requests")
@@ -773,7 +828,8 @@ def create_request() -> tuple[Response, int] | Response:
     )
 
     if _prefers_html():
-        return redirect("/", code=303)
+        target = _safe_redirect_target(request.form.get("next")) if request.mimetype == "application/x-www-form-urlencoded" else "/"
+        return redirect(target, code=303)
     return jsonify({**_serialize(row, files=files), "token": token}), 201
 
 
@@ -866,7 +922,8 @@ def decide_request(cmd_id: int, action: str) -> tuple[Response, int] | Response:
     _audit(user.username, action, cmd_id, **detail)
 
     if _prefers_html():
-        return redirect("/", code=303)
+        target = _safe_redirect_target(request.form.get("next")) if request.mimetype == "application/x-www-form-urlencoded" else "/"
+        return redirect(target, code=303)
     return jsonify(_serialize(row, files=files))
 
 
