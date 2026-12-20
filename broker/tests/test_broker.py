@@ -421,30 +421,20 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(after["files"], files)
 
     def test_dashboard_html_xss_rbac_and_no_token_leak(self) -> None:
-        form = urllib.parse.urlencode(
-            {
-                "host": "host-a",
-                "user": "root",
-                "argv": "systemctl status $TMPDIR/unit.service",
-                "reason": "<script>alert(1)</script>",
-            }
-        ).encode("utf-8")
-        st, hdrs, _ = self.req(
-            "POST",
-            "/v1/requests",
-            data=form,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"},
+        req1 = self._submit(
+            host="host-a",
+            user="root",
+            argv=["systemctl", "status", "$TMPDIR/unit.service"],
+            reason="<script>alert(1)</script>",
             auth=AGENT,
         )
-        self.assertEqual((st, hdrs.get("location")), (303, "/"))
+        req1_id = str(req1["id"])
+        token1 = str(req1["token"])
 
         req2 = self._submit(host="host-b", reason="approved check")
         token2 = str(req2["token"])
         self.req_json("POST", f"/v1/requests/{req2['id']}/approve", auth=ADMIN)
-
         _, _, listed = self.req_json("GET", "/v1/requests", auth=ADMIN)
-        assert isinstance(listed, list)
-        req1_id = next(str(item["id"]) for item in listed if item["id"] != req2["id"])
 
         # Pending tab shows only pending requests indexed by UUID, highlights $TMPDIR safely, and hides tokens.
         st, _, raw_admin = self.req("GET", "/", auth=ADMIN)
@@ -457,6 +447,7 @@ class BrokerTest(unittest.TestCase):
         self.assertNotIn(f"/v1/requests/{req2['id']}/cancel", admin_html)
         self.assertNotIn("<script>alert(1)</script>", admin_html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", admin_html)
+        self.assertNotIn(token1[:8], admin_html)
         self.assertNotIn(token2[:8], admin_html)
         self.assertNotIn("token_prefix", json.dumps(listed))
 
@@ -683,10 +674,15 @@ class BrokerTest(unittest.TestCase):
             statuses = list(pool.map(complete_race, range(8)))
         self.assertEqual((statuses.count(200), statuses.count(403)), (1, 7))
 
-    def test_csrf_and_proxy_fix(self) -> None:
+    def test_csrf_origin_and_content_type(self) -> None:
         for hdrs in (
             {"Sec-Fetch-Site": "cross-site"},
             {"Origin": "https://evil.example"},
+            {
+                "Origin": "https://spoofed.example",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "spoofed.example",
+            },
         ):
             with self.subTest(blocked=hdrs):
                 st, _, _ = self.req(
@@ -698,20 +694,41 @@ class BrokerTest(unittest.TestCase):
                 )
                 self.assertEqual(st, 403)
 
-        st, _, raw = self.req(
+        st_form, _, _ = self.req(
             "POST",
             "/v1/requests",
-            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "csrf"},
+            data=b"host=host-a&user=root&argv=id&reason=form",
             auth=AGENT,
-            headers={
-                "Sec-Fetch-Site": "same-origin",
-                "Origin": "https://broker.example.test",
-                "X-Forwarded-Proto": "https",
-                "X-Forwarded-Host": "broker.example.test",
-            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
-        self.assertEqual(st, 201)
-        cmd_id = json.loads(raw.decode("utf-8"))["id"]
+        self.assertEqual(st_form, 415)
+
+        with patch.dict(broker_app.app.config, {"SESSION_COOKIE_SECURE": True}):
+            st_http, _, _ = self.req(
+                "POST",
+                "/v1/requests",
+                {"host": "host-a", "user": "root", "argv": ["id"], "reason": "csrf"},
+                auth=AGENT,
+                headers={
+                    "Host": "broker.example.test",
+                    "Origin": "http://broker.example.test",
+                },
+            )
+            self.assertEqual(st_http, 403)
+
+            st, _, raw = self.req(
+                "POST",
+                "/v1/requests",
+                {"host": "host-a", "user": "root", "argv": ["id"], "reason": "csrf"},
+                auth=AGENT,
+                headers={
+                    "Host": "broker.example.test",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Origin": "https://broker.example.test",
+                },
+            )
+            self.assertEqual(st, 201)
+            cmd_id = json.loads(raw.decode("utf-8"))["id"]
 
         st, _, _ = self.req(
             "POST",

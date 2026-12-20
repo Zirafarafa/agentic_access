@@ -24,7 +24,7 @@ if ! command -v bwrap >/dev/null 2>&1; then
     exit 1
 fi
 
-AGENT_HOME="/home/{{ agent_access_user }}"
+AGENT_HOME="$HOME"
 AGENT_WORKSPACE="{{ agent_access_workspace }}"
 
 if [ ! -d "$AGENT_WORKSPACE" ]; then

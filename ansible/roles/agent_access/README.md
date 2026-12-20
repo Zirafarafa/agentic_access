@@ -10,6 +10,7 @@ Configures restricted, read-only SSH execution for an agent user via OpenSSH `Fo
 2. **Authorized Key**:
    - Deploys `agent_access_ssh_key` to `~{{ agent_access_user }}/.ssh/authorized_keys`.
 3. **OpenSSH Configuration Drop-In (`/etc/ssh/sshd_config.d/50-agent.conf`)**:
+   - Verifies `/etc/ssh/sshd_config` includes `/etc/ssh/sshd_config.d/*.conf` (fails cleanly if missing rather than modifying `/etc/ssh/sshd_config`).
    - Disables port, agent, X11, and tunnel forwarding.
    - Enforces `ForceCommand /usr/local/bin/agent-wrapper`.
 4. **Bubblewrap Sandbox (`/usr/local/bin/agent-wrapper`)**:

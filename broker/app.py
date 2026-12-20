@@ -44,7 +44,6 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import Engine, RowMapping, make_url
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
-from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
@@ -141,7 +140,6 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "").lower() in ("1", "true", "yes"),
 )
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 _engine_lock = threading.Lock()
 _init_lock = threading.Lock()
@@ -611,8 +609,11 @@ def _csrf_check() -> tuple[Response, int] | None:
         if sec_fetch_site is not None and sec_fetch_site not in ("same-origin", "none"):
             return jsonify(error="cross-site request blocked"), 403
         origin = request.headers.get("Origin")
-        if origin is not None and origin.rstrip("/") != request.host_url.rstrip("/"):
-            return jsonify(error="cross-origin request blocked"), 403
+        if origin is not None:
+            parsed = urllib.parse.urlsplit(origin)
+            req_scheme = "https" if app.config.get("SESSION_COOKIE_SECURE") else parsed.scheme
+            if parsed.netloc != request.host or parsed.scheme not in ("http", "https") or parsed.scheme != req_scheme:
+                return jsonify(error="cross-origin request blocked"), 403
     return None
 
 
@@ -791,30 +792,18 @@ def get_token_status(token: str) -> tuple[Response, int] | Response:
 @app.post("/v1/requests")
 @_require_auth()
 def create_request() -> tuple[Response, int] | Response:
-    if request.mimetype == "application/x-www-form-urlencoded":
-        raw_host = request.form.get("host", "")
-        raw_user = request.form.get("user", "")
-        raw_working_dir: Any = request.form.get("working_dir")
-        raw_argv_str = request.form.get("argv", "")
-        raw_reason: Any = request.form.get("reason", "")
-        raw_files: Any = None
-        try:
-            raw_argv = json.loads(raw_argv_str) if raw_argv_str.lstrip().startswith("[") else shlex.split(raw_argv_str)
-        except (json.JSONDecodeError, ValueError):
-            return jsonify(error="invalid argv field"), 400
-    elif request.mimetype in ("application/json", ""):
-        payload, err = _parse_json_object()
-        if err is not None:
-            return err
-        assert payload is not None
-        raw_host = payload.get("host")
-        raw_user = payload.get("user")
-        raw_working_dir = payload.get("working_dir")
-        raw_argv = payload.get("argv")
-        raw_reason = payload.get("reason")
-        raw_files = payload.get("files")
-    else:
+    if request.mimetype not in ("application/json", ""):
         return jsonify(error="unsupported content type"), 415
+    payload, err = _parse_json_object()
+    if err is not None:
+        return err
+    assert payload is not None
+    raw_host = payload.get("host")
+    raw_user = payload.get("user")
+    raw_working_dir = payload.get("working_dir")
+    raw_argv = payload.get("argv")
+    raw_reason = payload.get("reason")
+    raw_files = payload.get("files")
 
     host = _valid_ident(raw_host)
     if host is None:
@@ -881,9 +870,6 @@ def create_request() -> tuple[Response, int] | Response:
         file_count=len(parsed_files),
     )
 
-    if _prefers_html():
-        target = _safe_redirect_target(request.form.get("next")) if request.mimetype == "application/x-www-form-urlencoded" else "/"
-        return redirect(target, code=303)
     return jsonify({**_serialize(row, files=files), "token": token}), 201
 
 

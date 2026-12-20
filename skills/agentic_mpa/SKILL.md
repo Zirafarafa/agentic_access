@@ -29,7 +29,12 @@ Requires `AGENT_MPA_URL` and `AGENT_MPA_TOKEN` in the environment.
        "${AGENT_MPA_URL%/}/v1/requests"
    ```
    Optional fields: `"working_dir": "/abs/path"` (must exist on the target host) and `"files": [{"name": "patch.diff", "content": "..."}]` (UTF-8 text only, no `\x00` bytes; `.diff` attachments render visually for review).
-2. **Notify, Poll, or Withdraw:** Print request `id` and `${AGENT_MPA_URL%/}/`, then poll `GET "${AGENT_MPA_URL%/}/v1/tokens/<token>"` via `schedule` every `2m–3m` (never shell `sleep`; UI/listing endpoints are `admins`-only). Pending requests expire `2h` after minting; approved tokens expire `30m` after approval. Read `decision_reason` if `denied` or `cancelled`, or withdraw a superfluous pending request:
+2. **Notify, Poll, or Withdraw:** Print request `id` and `${AGENT_MPA_URL%/}/`, then poll status via `schedule` every `2m–3m` (never shell `sleep`; UI/listing endpoints are `admins`-only):
+   ```bash
+   printf 'header = "Authorization: Bearer %s"\n' "$AGENT_MPA_TOKEN" | \
+     curl -sf -K - "${AGENT_MPA_URL%/}/v1/tokens/<token>"
+   ```
+   Pending requests expire `2h` after minting; approved tokens expire `30m` after approval. Read `decision_reason` if `denied` or `cancelled`, or withdraw a superfluous pending request:
    ```bash
    printf 'header = "Authorization: Bearer %s"\n' "$AGENT_MPA_TOKEN" | \
      curl -sf -K - -X POST "${AGENT_MPA_URL%/}/v1/tokens/<token>/withdraw"

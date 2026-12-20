@@ -1,4 +1,10 @@
 ---
+- name: Validate required SSH public key
+  ansible.builtin.assert:
+    that:
+      - agent_access_ssh_key | trim | length > 0
+    fail_msg: "agent_access_ssh_key must be set to a non-empty SSH public key"
+
 - name: Load OS-specific variables
   ansible.builtin.include_vars: "{{ lookup('first_found', params) }}"
   vars:
@@ -46,14 +52,16 @@
     shell: /bin/bash
     create_home: true
     state: present
+  register: agent_access_user_info
 
 - name: Ensure agent home directory permissions
   ansible.builtin.file:
-    path: "/home/{{ agent_access_user }}"
+    path: "{{ agent_access_user_info.home }}"
     owner: "{{ agent_access_user }}"
     group: "{{ agent_access_user }}"
     mode: "0750"
     state: directory
+  when: agent_access_user_info.home is defined
 
 - name: Ensure agent workspace directory exists
   ansible.builtin.file:
@@ -66,7 +74,6 @@
 - name: Deploy authorized key for agent
   ansible.posix.authorized_key:
     user: "{{ agent_access_user }}"
-    path: "/home/{{ agent_access_user }}/.ssh/authorized_keys"
     state: present
     key: "{{ agent_access_ssh_key }}"
 
@@ -86,13 +93,19 @@
     mode: "0755"
     state: directory
 
-- name: Ensure sshd_config includes sshd_config.d drop-ins
-  ansible.builtin.lineinfile:
-    path: /etc/ssh/sshd_config
-    line: 'Include /etc/ssh/sshd_config.d/*.conf'
-    insertbefore: BOF
-    state: present
-  notify: agent_access | Restart sshd
+- name: Read sshd_config to verify drop-in include
+  ansible.builtin.slurp:
+    src: /etc/ssh/sshd_config
+  register: agent_access_sshd_config
+  check_mode: false
+
+- name: Verify sshd_config includes sshd_config.d drop-ins
+  ansible.builtin.assert:
+    that:
+      - "(agent_access_sshd_config.content | b64decode) is regex('(?m)^[ \\t]*Include[ \\t]+(?:/etc/ssh/)?sshd_config\\.d/\\*\\.conf\\b')"
+    fail_msg: >-
+      /etc/ssh/sshd_config must include /etc/ssh/sshd_config.d/*.conf
+      (add 'Include /etc/ssh/sshd_config.d/*.conf' at the end of /etc/ssh/sshd_config)
 
 - name: Deploy sshd drop-in configuration
   ansible.builtin.template:
