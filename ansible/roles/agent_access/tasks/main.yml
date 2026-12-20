@@ -85,32 +85,52 @@
     group: root
     mode: "0755"
 
-- name: Ensure sshd_config.d directory exists
-  ansible.builtin.file:
-    path: /etc/ssh/sshd_config.d
-    owner: root
-    group: root
-    mode: "0755"
-    state: directory
-
-- name: Read sshd_config to verify drop-in include
+- name: Read sshd_config to discover drop-in include directory
   ansible.builtin.slurp:
     src: /etc/ssh/sshd_config
   register: agent_access_sshd_config
   check_mode: false
 
-- name: Verify sshd_config includes sshd_config.d drop-ins
+- name: Resolve sshd_config drop-in include directory
+  ansible.builtin.set_fact:
+    _agent_sshd_include_dirs: >-
+      {{
+        (agent_access_sshd_config.content | b64decode)
+        | regex_findall('(?mi)^[ \t]*Include[ \t]+"?([^"#\s]+/\*(?:\.conf)?)"?(?:[ \t]|$)')
+        | map('dirname')
+        | map('regex_replace', '^([^/].*)$', '/etc/ssh/\1')
+        | list
+      }}
+
+- name: Verify sshd_config defines a drop-in Include directory
   ansible.builtin.assert:
     that:
-      - "(agent_access_sshd_config.content | b64decode) is regex('(?m)^[ \\t]*Include[ \\t]+(?:/etc/ssh/)?sshd_config\\.d/\\*\\.conf\\b')"
+      - _agent_sshd_include_dirs | length > 0
     fail_msg: >-
-      /etc/ssh/sshd_config must include /etc/ssh/sshd_config.d/*.conf
-      (add 'Include /etc/ssh/sshd_config.d/*.conf' at the end of /etc/ssh/sshd_config)
+      /etc/ssh/sshd_config must define an active drop-in Include directive
+      (for example: 'Include /etc/ssh/sshd_config.d/*.conf')
+
+- name: Set sshd drop-in directory path
+  ansible.builtin.set_fact:
+    _agent_sshd_dropin_dir: >-
+      {{
+        '/etc/ssh/sshd_config.d'
+        if '/etc/ssh/sshd_config.d' in _agent_sshd_include_dirs
+        else _agent_sshd_include_dirs[0]
+      }}
+
+- name: Ensure sshd drop-in directory exists
+  ansible.builtin.file:
+    path: "{{ _agent_sshd_dropin_dir }}"
+    owner: root
+    group: root
+    mode: "0755"
+    state: directory
 
 - name: Deploy sshd drop-in configuration
   ansible.builtin.template:
     src: 50-agent.conf.j2
-    dest: /etc/ssh/sshd_config.d/50-agent.conf
+    dest: "{{ _agent_sshd_dropin_dir }}/50-agent.conf"
     owner: root
     group: root
     mode: "0644"
