@@ -27,12 +27,10 @@
         <td class="muted">{{ cmd.pending_expires_at | fmt_ts }}</td>
         <td>
           <div class="row">
-            {% if user.grp == 'admins' %}
             <form method="post" action="/v1/requests/{{ cmd.id }}/approve">
               <input type="hidden" name="next" value="/" />
               <button type="submit" class="btn btn-approve">Approve</button>
             </form>
-            {% endif %}
             <a href="/requests/{{ cmd.id }}" class="btn">Review</a>
           </div>
         </td>

@@ -102,6 +102,7 @@ Agents request elevated host execution (`(host, user, argv, reason)` with option
 | `APPROVED_TTL_SECONDS` | `1800` | Lifetime of an approved single-use token from approval in seconds |
 | `LOKI_URL` | `""` | Optional Grafana Loki push endpoint for structured audit logs |
 | `SECRET_KEY` | Random on startup | Secret key signing browser `/login` session cookies (set persistently in production) |
+| `SESSION_COOKIE_SECURE` | `false` | Set `true` behind HTTPS reverse proxies to mark session cookies `Secure` |
 
 Run the broker unit tests:
 

@@ -51,6 +51,7 @@
   </style>
 </head>
 <body>
+  {% if user %}
   <header>
     <nav aria-label="Views">
       <a href="/" class="brand mono">mpa</a>
@@ -66,6 +67,7 @@
       {% endif %}
     </div>
   </header>
+  {% endif %}
   {% block content %}{% endblock %}
 </body>
 </html>

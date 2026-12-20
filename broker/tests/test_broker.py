@@ -735,12 +735,11 @@ class BrokerTest(unittest.TestCase):
             403,
         )
 
-        # Admin login sets HttpOnly, SameSite=Lax (and Secure when HTTPS) cookie and grants UI + decision access.
-        with patch.dict(broker_app.app.config, {"SECRET_KEY": "persistent-test-secret"}):
+        # Admin login sets HttpOnly, SameSite=Lax (and Secure when enabled) cookie and grants UI + decision access.
+        with patch.dict(broker_app.app.config, {"SECRET_KEY": "persistent-test-secret", "SESSION_COOKIE_SECURE": True}):
             login_resp = self.client.post(
                 "/login",
                 data={"username": ADMIN[0], "password": ADMIN[1], "next": f"/requests/{req_id}"},
-                headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "broker.example.test"},
             )
             self.assertEqual(login_resp.status_code, 303)
             self.assertEqual(login_resp.headers["Location"], f"/requests/{req_id}")

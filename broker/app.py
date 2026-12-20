@@ -23,7 +23,6 @@ import urllib.request
 import uuid
 
 from flask import Flask, Response, g, jsonify, redirect, render_template, request, session
-from flask.sessions import SecureCookieSessionInterface
 from markupsafe import Markup, escape
 from sqlalchemy import (
     CheckConstraint,
@@ -49,7 +48,6 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
-UUID_RE = re.compile(r"^[0-9a-f]{32}$")
 DEFAULT_DATABASE_URL = "sqlite:////data/approvals.db"
 PENDING_TTL_SECONDS = int(os.environ.get("PENDING_TTL_SECONDS", 7200))
 APPROVED_TTL_SECONDS = int(os.environ.get("APPROVED_TTL_SECONDS", 1800))
@@ -135,11 +133,6 @@ _COMMAND_COLUMNS = (
 HISTORY_STATUSES = tuple(s for s in VALID_STATUSES if s != "pending")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
-class _AutoSecureSessionInterface(SecureCookieSessionInterface):
-    def get_cookie_secure(self, app_obj: Flask) -> bool:
-        return bool(app_obj.config.get("SESSION_COOKIE_SECURE") or request.is_secure)
-
-
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 app.config.update(
@@ -147,8 +140,8 @@ app.config.update(
     SESSION_COOKIE_NAME="mpa_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "").lower() in ("1", "true", "yes"),
 )
-app.session_interface = _AutoSecureSessionInterface()
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 _engine_lock = threading.Lock()
@@ -296,12 +289,6 @@ def _audit(actor: str, action: str, command_id: str | None, **detail: Any) -> No
             pass
     except (urllib.error.URLError, OSError) as exc:
         print(f"warning: failed to push audit log to Loki: {exc}", file=sys.stderr)
-
-
-def _current_user() -> User:
-    user = getattr(g, "user", None)
-    assert isinstance(user, User)
-    return user
 
 
 def _resolve_auth_user() -> User | None:
@@ -660,7 +647,7 @@ def dashboard() -> str:
         items = _serialize_ui_rows(conn, conn.execute(stmt).mappings().all())
     return render_template(
         "pending.html",
-        user=_current_user(),
+        user=g.user,
         active_tab="pending",
         pending_count=pending_count,
         history_count=history_count,
@@ -711,7 +698,7 @@ def history() -> str:
     }
     return render_template(
         "history.html",
-        user=_current_user(),
+        user=g.user,
         active_tab="history",
         pending_count=pending_count,
         history_count=history_count,
@@ -725,8 +712,6 @@ def history() -> str:
 @app.get("/requests/<req_uuid>")
 @_require_auth(role="admins")
 def request_detail(req_uuid: str) -> tuple[Response, int] | str:
-    if not UUID_RE.fullmatch(req_uuid):
-        return jsonify(error="request not found"), 404
     now = int(time.time())
     with _get_engine().begin() as conn:
         _expire_stale(conn, now)
@@ -749,7 +734,7 @@ def request_detail(req_uuid: str) -> tuple[Response, int] | str:
     cmd = _serialize(row, files=raw_files)
     return render_template(
         "detail.html",
-        user=_current_user(),
+        user=g.user,
         active_tab="pending" if cmd["status"] == "pending" else "history",
         pending_count=pending_count,
         history_count=history_count,
@@ -779,8 +764,6 @@ def _get_detail_by(where_clause: Any) -> tuple[Response, int] | Response:
 @app.get("/v1/requests/<req_uuid>")
 @_require_auth(role="admins")
 def get_request(req_uuid: str) -> tuple[Response, int] | Response:
-    if not UUID_RE.fullmatch(req_uuid):
-        return jsonify(error="request not found"), 404
     return _get_detail_by(commands.c.request_uuid == req_uuid)
 
 
@@ -844,7 +827,7 @@ def create_request() -> tuple[Response, int] | Response:
         return jsonify(error=file_err), 400
     assert parsed_files is not None
 
-    user = _current_user()
+    user: User = g.user
     now = int(time.time())
     token = secrets.token_urlsafe(32)
     req_uuid = uuid.uuid4().hex
@@ -898,7 +881,7 @@ def withdraw_token(token: str) -> tuple[Response, int] | Response:
     if not TOKEN_RE.fullmatch(token):
         return jsonify(error="invalid token format"), 400
 
-    user = _current_user()
+    user: User = g.user
     now = int(time.time())
     th = _token_hash(token)
 
@@ -937,9 +920,7 @@ def withdraw_token(token: str) -> tuple[Response, int] | Response:
 @app.post("/v1/requests/<req_uuid>/cancel", defaults={"action": "cancel"})
 @_require_auth(role="admins")
 def decide_request(req_uuid: str, action: str) -> tuple[Response, int] | Response:
-    if not UUID_RE.fullmatch(req_uuid):
-        return jsonify(error="request not found"), 404
-    user = _current_user()
+    user: User = g.user
     now = int(time.time())
 
     decision_reason: str | None = None
