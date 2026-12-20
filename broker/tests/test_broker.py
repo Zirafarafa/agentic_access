@@ -449,7 +449,8 @@ class BrokerTest(unittest.TestCase):
         self.assertNotIn(f"/v1/requests/{req2['id']}/cancel", admin_html)
         self.assertNotIn("<script>alert(1)</script>", admin_html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", admin_html)
-        self.assertNotIn(token2, admin_html)
+        self.assertNotIn(token2[:8], admin_html)
+        self.assertNotIn("token_prefix", json.dumps(listed))
 
         self.assertEqual(self.req("GET", "/", auth=AGENT)[0], 403)
 
@@ -465,7 +466,7 @@ class BrokerTest(unittest.TestCase):
         detail2_admin = raw_detail2_admin.decode("utf-8")
         self.assertIn('href="/history"', detail2_admin)
         self.assertIn(f"/v1/requests/{req2['id']}/cancel", detail2_admin)
-        self.assertNotIn(token2, detail2_admin)
+        self.assertNotIn(token2[:8], detail2_admin)
 
         self.assertEqual(self.req("GET", f"/requests/{req2['id']}", auth=AGENT)[0], 403)
         self.assertEqual(self.req("GET", "/requests/1", auth=ADMIN)[0], 404)

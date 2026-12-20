@@ -79,7 +79,6 @@ commands = Table(
     Column("id", Integer, primary_key=True, autoincrement=True),
     Column("request_uuid", String(32), nullable=False, unique=True),
     Column("token_hash", String(64), nullable=False, unique=True),
-    Column("token_prefix", String(12), nullable=False),
     Column("host", String(255), nullable=False),
     Column("target_user", String(255), nullable=False),
     Column("working_dir", Text, nullable=True),
@@ -112,7 +111,6 @@ command_files = Table(
 _COMMAND_COLUMNS = (
     commands.c.id,
     commands.c.request_uuid,
-    commands.c.token_prefix,
     commands.c.host,
     commands.c.target_user,
     commands.c.working_dir,
@@ -360,7 +358,6 @@ def _serialize(
 ) -> dict[str, Any]:
     item: dict[str, Any] = {
         "id": row["request_uuid"],
-        "token_prefix": row["token_prefix"],
         "host": row["host"],
         "user": row["target_user"],
         "working_dir": row["working_dir"],
@@ -836,7 +833,6 @@ def create_request() -> tuple[Response, int] | Response:
             insert(commands).values(
                 request_uuid=req_uuid,
                 token_hash=_token_hash(token),
-                token_prefix=token[:8],
                 host=host,
                 target_user=target_user,
                 working_dir=working_dir,
