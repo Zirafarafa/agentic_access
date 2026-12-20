@@ -21,20 +21,25 @@ description: >-
 
 Requires `AGENT_MPA_URL`, `AGENT_MPA_USER`, and `AGENT_MPA_PASS` in the environment.
 
-1. **Submit** with the narrowest auditable `argv` array (avoid inline shells like `bash -c` or `python3 -c` when a single-purpose binary works, and never `cat` entire privileged config files that may hold secrets):
+1. **Submit & Save Token:** Submit with explicit `user` and the narrowest auditable `argv` (avoid inline shells like `bash -c` or `python3 -c` when a single-purpose binary works, and never attach secrets). Save the single-use `token` returned once in the `201` response (`GET` queries never re-expose it):
    ```bash
    curl -sf -u "$AGENT_MPA_USER:$AGENT_MPA_PASS" \
      -H 'Content-Type: application/json' \
-     -d '{"host":"<host>","argv":["<cmd>","<arg>"],"reason":"<concise reason>"}' \
+     -d '{"host":"<host>","user":"<target_user>","argv":["<cmd>","<arg>"],"reason":"<concise reason>"}' \
      "${AGENT_MPA_URL%/}/v1/requests"
    ```
-2. **Notify & Poll:** Print the request `id` and `${AGENT_MPA_URL%/}/`, then poll `GET "${AGENT_MPA_URL%/}/v1/requests/<id>"` with `schedule` every `2m–3m` (never shell `sleep`, never back off beyond `5m` against short token TTLs). Read `decision_reason` if `denied`, and re-submit immediately if an approved request returns `.token == null`.
+   Optional fields: `"working_dir": "/abs/path"` (must exist on the target host) and `"files": [{"name": "patch.diff", "content": "..."}]` (UTF-8 text only, no `\x00` bytes; `.diff` attachments render visually for review).
+2. **Notify, Poll, or Withdraw:** Print request `id` and `${AGENT_MPA_URL%/}/`, then poll `GET "${AGENT_MPA_URL%/}/v1/requests/<id>"` (or `/v1/tokens/<token>`) via `schedule` every `2m–3m` (never shell `sleep`). Pending requests expire `2h` after minting; approved tokens expire `30m` after approval. Read `decision_reason` if `denied` or `cancelled`, or withdraw a superfluous pending request:
+   ```bash
+   curl -sf -u "$AGENT_MPA_USER:$AGENT_MPA_PASS" -X POST "${AGENT_MPA_URL%/}/v1/tokens/<token>/withdraw"
+   ```
 3. **Execute** once `approved`:
    ```bash
-   ssh -o BatchMode=yes -o ConnectTimeout=5 <user>@<host> sudo /usr/local/sbin/exec-elevated-command <token>
+   ssh -o BatchMode=yes -o ConnectTimeout=5 <agent_user>@<host> sudo /usr/local/sbin/exec-elevated-command <token>
    ```
 
 ## Host Execution Rules
 
-- **Runs directly as `root`:** `exec-elevated-command` executes `argv` without a shell as `root`—do not wrap commands in `sudo` inside `argv`.
-- **Payload-binding wrappers:** When invoking root-owned wrapper scripts that accept a payload file, pass `--file <path> --sha256 <hex>` so the approved `argv` binds the exact reviewed bytes.
+- **Runs as requested `user` without a shell:** `exec-elevated-command` executes `argv` directly as the submitted local `user` (`root` only when `"user": "root"` is submitted)—do not wrap commands in `sudo` inside `argv`.
+- **File staging & `$TMPDIR`:** Attached text files are written into a fresh `0o700` `$TMPDIR` owned by `user`, literal `$TMPDIR` is expanded across `argv` (and exported in `env`), and `$TMPDIR` is deleted automatically as soon as execution completes or fails.
+- **Working directory:** When `working_dir` is set, execution runs there (failing cleanly before start if the directory is missing or inaccessible to `user`); otherwise execution runs inside `$TMPDIR`.

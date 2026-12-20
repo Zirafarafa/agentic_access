@@ -75,7 +75,7 @@ agent_access_elevated_commands:
 
 ## 2. Elevated Command Broker (`broker/` and `compose.yml`)
 
-Agents request elevated host execution (`(host, argv, reason)`) from `mpa`; an administrator approves or denies each request in the web UI or API, minting a short-lived, host-bound single-use token redeemed by `/usr/local/sbin/exec-elevated-command`.
+Agents request elevated host execution (`(host, user, argv, reason)` with optional `working_dir` and text/`.diff` `files`) from `mpa`, receiving a host-bound single-use token upfront; an administrator approves or denies each request in the web UI or API, and `/usr/local/sbin/exec-elevated-command` runs the approved command as the requested user with any staged `$TMPDIR` files.
 
 ### Quick Start (Docker Compose)
 
