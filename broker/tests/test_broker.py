@@ -29,6 +29,7 @@ import app as broker_app  # noqa: E402
 
 ADMIN = ("alice-admin", "admin-pass-1")
 AGENT = ("bob-agent", "agent-pass-1")
+AGENT2 = ("carol-agent", "agent-pass-2")
 
 
 class BrokerTest(unittest.TestCase):
@@ -41,6 +42,7 @@ class BrokerTest(unittest.TestCase):
         broker_app.init_db(self.db_url)
         broker_app.upsert_user(ADMIN[0], generate_password_hash(ADMIN[1]), "admins")
         broker_app.upsert_user(AGENT[0], generate_password_hash(AGENT[1]), "agents")
+        broker_app.upsert_user(AGENT2[0], generate_password_hash(AGENT2[1]), "agents")
         self.client = broker_app.app.test_client()
 
     def tearDown(self) -> None:
@@ -52,8 +54,8 @@ class BrokerTest(unittest.TestCase):
     def _auth_hdr(auth: tuple[str, str] | None) -> dict[str, str]:
         if auth is None:
             return {}
-        token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
-        return {"Authorization": f"Basic {token}"}
+        creds = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
+        return {"Authorization": f"Basic {creds}"}
 
     def req(
         self,
@@ -85,6 +87,32 @@ class BrokerTest(unittest.TestCase):
         st, hdrs, raw = self.req(method, path, payload, auth=auth, headers={"Accept": "application/json"})
         return st, hdrs, json.loads(raw.decode("utf-8")) if raw else None
 
+    def _submit(
+        self,
+        *,
+        host: str = "host-a",
+        user: str = "root",
+        argv: list[str] | None = None,
+        reason: str = "routine check",
+        working_dir: str | None = None,
+        files: list[dict[str, str]] | None = None,
+        auth: tuple[str, str] = AGENT,
+    ) -> dict[str, object]:
+        body: dict[str, object] = {
+            "host": host,
+            "user": user,
+            "argv": argv or ["id"],
+            "reason": reason,
+        }
+        if working_dir is not None:
+            body["working_dir"] = working_dir
+        if files is not None:
+            body["files"] = files
+        st, _, data = self.req_json("POST", "/v1/requests", body, auth=auth)
+        self.assertEqual(st, 201, data)
+        assert isinstance(data, dict)
+        return data
+
     @contextmanager
     def _loki_server(self) -> Iterator[tuple[str, list[tuple[str, dict[str, object]]]]]:
         received: list[tuple[str, dict[str, object]]] = []
@@ -110,98 +138,242 @@ class BrokerTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
-    def test_auth_rbac_and_validation(self) -> None:
+    def test_auth_rbac_and_request_validation(self) -> None:
+        fake_tok = "A" * 43
         for method, path in (
             ("GET", "/"),
             ("GET", "/v1/requests"),
             ("POST", "/v1/requests"),
             ("GET", "/v1/requests/1"),
+            ("GET", f"/v1/tokens/{fake_tok}"),
+            ("POST", f"/v1/tokens/{fake_tok}/withdraw"),
             ("POST", "/v1/requests/1/approve"),
             ("POST", "/v1/requests/1/deny"),
+            ("POST", "/v1/requests/1/cancel"),
         ):
             with self.subTest(unauth=(method, path)):
                 st, hdrs, _ = self.req(method, path)
                 self.assertEqual(st, 401)
                 self.assertIn("Basic", hdrs.get("www-authenticate", ""))
 
-        for payload in (
-            {"host": "", "argv": ["id"]},
-            {"host": "bad host", "argv": ["id"]},
-            {"host": "host-a", "argv": []},
-            {"host": "host-a", "argv": ["  "]},
-            {"host": "host-a", "argv": [123]},
+        for bad_payload in (
+            {"host": "", "user": "root", "argv": ["id"], "reason": "ok"},
+            {"host": "bad host", "user": "root", "argv": ["id"], "reason": "ok"},
+            {"host": "host-a", "user": "", "argv": ["id"], "reason": "ok"},
+            {"host": "host-a", "user": "bad user", "argv": ["id"], "reason": "ok"},
+            {"host": "host-a", "user": "root", "argv": [], "reason": "ok"},
+            {"host": "host-a", "user": "root", "argv": ["  "], "reason": "ok"},
+            {"host": "host-a", "user": "root", "argv": [123], "reason": "ok"},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": ""},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "   "},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "working_dir": "relative/path"},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "working_dir": "/tmp/../etc"},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "working_dir": "/tmp\x00bad"},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "files": "not-a-list"},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "files": [{"name": "../etc/passwd", "content": "x"}]},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "files": [{"name": "/abs/file", "content": "x"}]},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "files": [{"name": "a\\b", "content": "x"}]},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "files": [{"name": "bad\nname", "content": "x"}]},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "ok", "files": [{"name": "bin.dat", "content": "abc\x00def"}]},
+            {
+                "host": "host-a",
+                "user": "root",
+                "argv": ["id"],
+                "reason": "ok",
+                "files": [{"name": "a.txt", "content": "1"}, {"name": "a.txt", "content": "2"}],
+            },
         ):
-            with self.subTest(bad_request=payload):
-                st, _, _ = self.req_json("POST", "/v1/requests", payload, auth=AGENT)
+            with self.subTest(bad_request=bad_payload):
+                st, _, _ = self.req_json("POST", "/v1/requests", bad_payload, auth=AGENT)
                 self.assertEqual(st, 400)
 
-        st, _, req1 = self.req_json("POST", "/v1/requests", {"host": "host-a", "argv": ["id"]}, auth=AGENT)
-        self.assertEqual(st, 201)
-        assert isinstance(req1, dict)
-        req1_id = req1["id"]
+        # Oversized payload (> 2 MiB) returns 413.
+        st, _, _ = self.req_json(
+            "POST",
+            "/v1/requests",
+            {
+                "host": "host-a",
+                "user": "root",
+                "argv": ["cat"],
+                "reason": "big",
+                "files": [{"name": "big.txt", "content": "x" * (2 * 1024 * 1024 + 1024)}],
+            },
+            auth=AGENT,
+        )
+        self.assertEqual(st, 413)
 
-        _, _, req2 = self.req_json("POST", "/v1/requests", {"host": "host-b", "argv": ["uptime"]}, auth=AGENT)
-        assert isinstance(req2, dict)
-        req2_id = req2["id"]
+        req1 = self._submit(host="host-a", user="chris", working_dir="/srv/app", reason="run check")
+        token1 = str(req1["token"])
+        self.assertRegex(token1, r"^[A-Za-z0-9_-]{32,64}$")
+        self.assertEqual(req1["status"], "pending")
+        self.assertEqual(req1["pending_expires_at"], int(req1["created_at"]) + broker_app.PENDING_TTL_SECONDS)
+        self.assertIsNone(req1["approved_expires_at"])
 
-        for action in ("approve", "deny"):
-            with self.subTest(agent_action=action):
-                st, _, _ = self.req_json("POST", f"/v1/requests/{req1_id}/{action}", auth=AGENT)
+        # Subsequent status queries work by token or id for agents/admins without re-exposing token.
+        for path in (f"/v1/tokens/{token1}", f"/v1/requests/{req1['id']}"):
+            for caller in (AGENT, AGENT2, ADMIN):
+                st, _, polled = self.req_json("GET", path, auth=caller)
+                self.assertEqual(st, 200)
+                assert isinstance(polled, dict)
+                self.assertNotIn("token", polled)
+                self.assertEqual((polled["user"], polled["working_dir"]), ("chris", "/srv/app"))
+
+        self.assertEqual(self.req_json("GET", "/v1/tokens/bad", auth=AGENT)[0], 400)
+        self.assertEqual(self.req_json("GET", f"/v1/tokens/{'Z' * 43}", auth=AGENT)[0], 404)
+
+        req2 = self._submit(host="host-b", argv=["uptime"], reason="check load")
+
+        for action in ("approve", "deny", "cancel"):
+            with self.subTest(agent_forbidden=action):
+                st, _, _ = self.req_json("POST", f"/v1/requests/{req1['id']}/{action}", {"reason": "x"}, auth=AGENT)
                 self.assertEqual(st, 403)
+
+        # Deny requires non-empty reason.
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req2['id']}/deny", auth=ADMIN)[0], 400)
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req2['id']}/deny", {"reason": "   "}, auth=ADMIN)[0], 400)
 
         for method, path in (
             ("GET", "/v1/requests/9999"),
             ("POST", "/v1/requests/9999/approve"),
             ("POST", "/v1/requests/9999/deny"),
+            ("POST", "/v1/requests/9999/cancel"),
+            ("POST", f"/v1/tokens/{'Z' * 43}/withdraw"),
         ):
             with self.subTest(missing=(method, path)):
-                st, _, _ = self.req_json(method, path, auth=ADMIN)
+                st, _, _ = self.req_json(method, path, {"reason": "missing"}, auth=ADMIN)
                 self.assertEqual(st, 404)
 
-        for cmd_id, first, second, body in (
-            (req1_id, "approve", "approve", None),
-            (req2_id, "deny", "approve", {"reason": "too broad"}),
-        ):
-            st, _, decided = self.req_json("POST", f"/v1/requests/{cmd_id}/{first}", body, auth=ADMIN)
-            self.assertEqual(st, 200)
-            assert isinstance(decided, dict)
-            self.assertNotIn("token", decided)
-            if first == "deny":
-                self.assertEqual(decided["decision_reason"], "too broad")
-            st, _, _ = self.req_json("POST", f"/v1/requests/{cmd_id}/{second}", auth=ADMIN)
-            self.assertEqual(st, 409)
+        st, _, decided1 = self.req_json("POST", f"/v1/requests/{req1['id']}/approve", auth=ADMIN)
+        self.assertEqual(st, 200)
+        assert isinstance(decided1, dict)
+        self.assertEqual(decided1["status"], "approved")
+        self.assertNotIn("token", decided1)
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req1['id']}/approve", auth=ADMIN)[0], 409)
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req1['id']}/deny", {"reason": "late"}, auth=ADMIN)[0], 409)
 
-        st, _, _ = self.req_json("POST", f"/v1/requests/{req1_id}/deny", auth=ADMIN)
-        self.assertEqual(st, 409)
+        st, _, decided2 = self.req_json(
+            "POST", f"/v1/requests/{req2['id']}/deny", {"reason": "too broad"}, auth=ADMIN
+        )
+        self.assertEqual(st, 200)
+        assert isinstance(decided2, dict)
+        self.assertEqual((decided2["status"], decided2["decision_reason"]), ("denied", "too broad"))
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req2['id']}/approve", auth=ADMIN)[0], 409)
 
-    def test_consume_invariants_and_concurrency(self) -> None:
+    def test_withdraw_cancel_and_lazy_two_stage_expiry(self) -> None:
+        # Agent withdraw: non-owner agent gets 403; owner succeeds; cannot be approved/consumed after.
+        req_w = self._submit(reason="withdraw test")
+        tok_w = str(req_w["token"])
+        self.assertEqual(self.req_json("POST", f"/v1/tokens/{tok_w}/withdraw", auth=AGENT2)[0], 403)
+        st, _, withdrawn = self.req_json("POST", f"/v1/tokens/{tok_w}/withdraw", auth=AGENT)
+        self.assertEqual(st, 200)
+        assert isinstance(withdrawn, dict)
+        self.assertEqual(withdrawn["status"], "withdrawn")
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req_w['id']}/approve", auth=ADMIN)[0], 409)
+        self.assertEqual(self.req_json("POST", f"/v1/tokens/{tok_w}/withdraw", auth=AGENT)[0], 409)
+        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": tok_w, "host": "host-a"})[0], 403)
+
+        # Admin cancel of unused approved token: pending -> 409, approved -> cancelled, replay -> 403.
+        req_c = self._submit(reason="cancel test")
+        tok_c = str(req_c["token"])
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req_c['id']}/cancel", auth=ADMIN)[0], 409)
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req_c['id']}/approve", auth=ADMIN)[0], 200)
+        st, _, cancelled = self.req_json(
+            "POST", f"/v1/requests/{req_c['id']}/cancel", {"reason": "no longer needed"}, auth=ADMIN
+        )
+        self.assertEqual(st, 200)
+        assert isinstance(cancelled, dict)
+        self.assertEqual((cancelled["status"], cancelled["decision_reason"]), ("cancelled", "no longer needed"))
+        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": tok_c, "host": "host-a"})[0], 403)
+
+        # Lazy 2h pending expiry.
+        req_p_exp = self._submit(reason="pending expiry")
+        tok_p_exp = str(req_p_exp["token"])
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE commands SET pending_expires_at = ? WHERE id = ?", (int(time.time()) - 1, req_p_exp["id"]))
+            conn.commit()
+        _, _, p_polled = self.req_json("GET", f"/v1/tokens/{tok_p_exp}", auth=AGENT)
+        assert isinstance(p_polled, dict)
+        self.assertEqual(p_polled["status"], "expired")
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req_p_exp['id']}/approve", auth=ADMIN)[0], 409)
+        self.assertEqual(self.req_json("POST", f"/v1/tokens/{tok_p_exp}/withdraw", auth=AGENT)[0], 409)
+        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": tok_p_exp, "host": "host-a"})[0], 403)
+
+        # Approved near the 2h mark still gets the full 30m approval window, then expires lazily.
+        req_a_exp = self._submit(reason="approval window")
+        tok_a_exp = str(req_a_exp["token"])
+        now = int(time.time())
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE commands SET pending_expires_at = ? WHERE id = ?", (now + 60, req_a_exp["id"]))
+            conn.commit()
+        st, _, approved = self.req_json("POST", f"/v1/requests/{req_a_exp['id']}/approve", auth=ADMIN)
+        self.assertEqual(st, 200)
+        assert isinstance(approved, dict)
+        self.assertGreater(int(approved["approved_expires_at"]), int(approved["pending_expires_at"]))
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE commands SET approved_expires_at = ? WHERE id = ?", (int(time.time()) - 1, req_a_exp["id"]))
+            conn.commit()
+        _, _, a_polled = self.req_json("GET", f"/v1/tokens/{tok_a_exp}", auth=AGENT)
+        assert isinstance(a_polled, dict)
+        self.assertEqual(a_polled["status"], "expired")
+        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": tok_a_exp, "host": "host-a"})[0], 403)
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{req_a_exp['id']}/cancel", auth=ADMIN)[0], 409)
+
+    def test_consume_attachments_concurrency_and_denial_audit(self) -> None:
         for bad in ({"token": "short", "host": "host-a"}, {"token": "A" * 43, "host": ""}):
             with self.subTest(bad_consume=bad):
                 st, _, _ = self.req_json("POST", "/v1/consume", bad)
                 self.assertEqual(st, 400)
 
-        _, _, created = self.req_json(
-            "POST", "/v1/requests", {"host": "host-a", "argv": ["systemctl", "restart", "caddy"]}, auth=AGENT
+        files = [
+            {"name": "fix.diff", "content": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"},
+            {"name": "nested/notes.txt", "content": "utf-8 check: ✓\n"},
+        ]
+        created = self._submit(
+            host="host-a",
+            user="deploy",
+            working_dir="/srv/app",
+            argv=["patch", "-p1", "-i", "$TMPDIR/fix.diff"],
+            reason="apply patch",
+            files=files,
         )
-        assert isinstance(created, dict)
         req_id = created["id"]
-        _, _, pending = self.req_json("GET", f"/v1/requests/{req_id}", auth=AGENT)
-        assert isinstance(pending, dict)
-        self.assertNotIn("token", pending)
+        token = str(created["token"])
 
-        self.req_json("POST", f"/v1/requests/{req_id}/approve", auth=ADMIN)
-        _, _, detail = self.req_json("GET", f"/v1/requests/{req_id}", auth=AGENT)
-        assert isinstance(detail, dict)
-        token = detail["token"]
-        self.assertRegex(token, r"^[A-Za-z0-9_-]{32,64}$")
+        stdout_buf = io.StringIO()
+        with redirect_stdout(stdout_buf):
+            # Pending token rejected and logged, yet stays pending for future approval.
+            self.assertEqual(self.req_json("POST", "/v1/consume", {"token": token, "host": "host-a"})[0], 403)
+            self.assertEqual(self.req_json("POST", "/v1/consume", {"token": "Z" * 43, "host": "host-a"})[0], 403)
+
+            _, _, still_pending = self.req_json("GET", f"/v1/tokens/{token}", auth=AGENT)
+            assert isinstance(still_pending, dict)
+            self.assertEqual(still_pending["status"], "pending")
+
+            self.assertEqual(self.req_json("POST", f"/v1/requests/{req_id}/approve", auth=ADMIN)[0], 200)
+
+            # Wrong host fails and logs host_mismatch without consuming valid token.
+            self.assertEqual(self.req_json("POST", "/v1/consume", {"token": token, "host": "other"})[0], 403)
+
+        events = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(
+            [(e["action"], e["command_id"], e.get("reason")) for e in events],
+            [
+                ("consume_denied", req_id, "pending"),
+                ("consume_denied", None, "unknown_token"),
+                ("approve", req_id, None),
+                ("consume_denied", req_id, "host_mismatch"),
+            ],
+        )
+
+        # List API hides token and reports file_count without dumping attachment contents.
         _, _, listed = self.req_json("GET", "/v1/requests", auth=AGENT)
         assert isinstance(listed, list)
         self.assertNotIn("token", listed[0])
+        self.assertEqual(listed[0]["file_count"], 2)
+        self.assertNotIn("files", listed[0])
 
-        # Wrong host fails with 403 and does not consume token.
-        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": token, "host": "other"})[0], 403)
-
-        # Concurrent consume allows exactly one 200 with exact argv, rest 403.
+        # Concurrent consume allows exactly one 200 with full execution payload.
         barrier = threading.Barrier(8)
 
         def call(_: int) -> tuple[int, object]:
@@ -213,34 +385,30 @@ class BrokerTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(call, range(8)))
 
-        self.assertEqual([r for r in results if r[0] == 200], [(200, {"argv": ["systemctl", "restart", "caddy"]})])
+        expected_payload = {
+            "argv": ["patch", "-p1", "-i", "$TMPDIR/fix.diff"],
+            "user": "deploy",
+            "working_dir": "/srv/app",
+            "files": files,
+        }
+        self.assertEqual([r for r in results if r[0] == 200], [(200, expected_payload)])
         self.assertEqual(sum(1 for st, _ in results if st == 403), 7)
 
-        # Replay fails and GET /v1/requests/{id} hides token once used.
+        # Replay fails and status reflects consumed.
         self.assertEqual(self.req_json("POST", "/v1/consume", {"token": token, "host": "host-a"})[0], 403)
-        _, _, after = self.req_json("GET", f"/v1/requests/{req_id}", auth=AGENT)
+        _, _, after = self.req_json("GET", f"/v1/tokens/{token}", auth=AGENT)
         assert isinstance(after, dict)
-        self.assertNotIn("token", after)
-
-        # Expired token fails with 403 and hides token.
-        _, _, exp_req = self.req_json("POST", "/v1/requests", {"host": "host-a", "argv": ["id"]}, auth=AGENT)
-        assert isinstance(exp_req, dict)
-        exp_id = exp_req["id"]
-        self.req_json("POST", f"/v1/requests/{exp_id}/approve", auth=ADMIN)
-        _, _, exp_detail = self.req_json("GET", f"/v1/requests/{exp_id}", auth=AGENT)
-        assert isinstance(exp_detail, dict)
-        exp_token = exp_detail["token"]
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.execute("UPDATE commands SET expires_at = ? WHERE id = ?", (int(time.time()) - 1, exp_id))
-            conn.commit()
-        _, _, expired = self.req_json("GET", f"/v1/requests/{exp_id}", auth=AGENT)
-        assert isinstance(expired, dict)
-        self.assertNotIn("token", expired)
-        self.assertEqual(self.req_json("POST", "/v1/consume", {"token": exp_token, "host": "host-a"})[0], 403)
+        self.assertEqual(after["status"], "consumed")
+        self.assertEqual(after["files"], files)
 
     def test_dashboard_html_xss_rbac_and_no_token_leak(self) -> None:
         form = urllib.parse.urlencode(
-            {"host": "host-a", "argv": "systemctl status 'docker'", "reason": "<script>alert(1)</script>"}
+            {
+                "host": "host-a",
+                "user": "root",
+                "argv": "systemctl status 'docker'",
+                "reason": "<script>alert(1)</script>",
+            }
         ).encode("utf-8")
         st, hdrs, _ = self.req(
             "POST",
@@ -251,27 +419,26 @@ class BrokerTest(unittest.TestCase):
         )
         self.assertEqual((st, hdrs.get("location")), (303, "/"))
 
-        _, _, req2 = self.req_json("POST", "/v1/requests", {"host": "host-b", "argv": ["id"]}, auth=AGENT)
-        assert isinstance(req2, dict)
+        req2 = self._submit(host="host-b", reason="approved check")
+        token2 = str(req2["token"])
         self.req_json("POST", f"/v1/requests/{req2['id']}/approve", auth=ADMIN)
-        _, _, req2_detail = self.req_json("GET", f"/v1/requests/{req2['id']}", auth=AGENT)
-        assert isinstance(req2_detail, dict)
-        token = req2_detail["token"]
 
         st, _, raw_admin = self.req("GET", "/", auth=ADMIN)
         admin_html = raw_admin.decode("utf-8")
         self.assertEqual(st, 200)
         self.assertIn("/v1/requests/1/approve", admin_html)
         self.assertIn("/v1/requests/1/deny", admin_html)
+        self.assertIn(f"/v1/requests/{req2['id']}/cancel", admin_html)
         self.assertNotIn("<script>alert(1)</script>", admin_html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", admin_html)
-        self.assertNotIn(token, admin_html)
+        self.assertNotIn(token2, admin_html)
 
         _, _, raw_agent = self.req("GET", "/", auth=AGENT)
         agent_html = raw_agent.decode("utf-8")
         self.assertNotIn("/approve", agent_html)
         self.assertNotIn("/deny", agent_html)
-        self.assertNotIn(token, agent_html)
+        self.assertNotIn("/cancel", agent_html)
+        self.assertNotIn(token2, agent_html)
 
     def test_cli_add_user_and_audit_log(self) -> None:
         env = dict(os.environ, DATABASE_URL=self.db_url)
@@ -294,27 +461,9 @@ class BrokerTest(unittest.TestCase):
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         self.assertEqual(mode.lower(), "wal")
 
-        stdout_buf = io.StringIO()
-        with redirect_stdout(stdout_buf):
-            _, _, req = self.req_json(
-                "POST", "/v1/requests", {"host": "host-a", "argv": ["id"]}, auth=("cli-user", "second-pw")
-            )
-            assert isinstance(req, dict)
-            self.req_json("POST", f"/v1/requests/{req['id']}/approve", auth=ADMIN)
-            _, _, req_detail = self.req_json("GET", f"/v1/requests/{req['id']}", auth=AGENT)
-            assert isinstance(req_detail, dict)
-            token = req_detail["token"]
-            self.req_json("POST", "/v1/consume", {"token": token, "host": "other"})
-            self.req_json("POST", "/v1/consume", {"token": token, "host": "host-a"})
-            self.req_json("GET", "/v1/requests", auth=(ADMIN[0], "bad"))
-
-        events = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
-        self.assertEqual([e["action"] for e in events], ["request", "approve", "consume_denied", "consume", "auth_failed"])
-
         with self._loki_server() as (loki_url, received):
             with patch.dict(os.environ, {"LOKI_URL": loki_url}), redirect_stdout(io.StringIO()):
-                st, _, _ = self.req_json("POST", "/v1/requests", {"host": "host-a", "argv": ["uptime"]}, auth=AGENT)
-                self.assertEqual(st, 201)
+                self._submit(reason="loki check")
 
         self.assertEqual(len(received), 1)
         content_type, loki_payload = received[0]
@@ -328,11 +477,10 @@ class BrokerTest(unittest.TestCase):
 
         stderr_buf = io.StringIO()
         with patch.dict(os.environ, {"LOKI_URL": loki_url}), redirect_stdout(io.StringIO()), redirect_stderr(stderr_buf):
-            st, _, _ = self.req_json("POST", "/v1/requests", {"host": "host-a", "argv": ["uptime"]}, auth=AGENT)
-        self.assertEqual(st, 201)
+            self._submit(reason="loki warn")
         self.assertIn("Loki", stderr_buf.getvalue())
 
-    def test_complete_validation_persistence_audit_and_outcome_html(self) -> None:
+    def test_complete_validation_persistence_audit_and_concurrency(self) -> None:
         for bad in (
             {"token": "short", "host": "host-a", "exit_code": 0, "duration_ms": 1},
             {"token": "A" * 43, "host": "", "exit_code": 0, "duration_ms": 1},
@@ -347,45 +495,35 @@ class BrokerTest(unittest.TestCase):
             with self.subTest(bad_complete=bad):
                 self.assertEqual(self.req_json("POST", "/v1/complete", bad)[0], 400)
 
-        _, _, created = self.req_json("POST", "/v1/requests", {"host": "host-a", "argv": ["id"]}, auth=AGENT)
-        assert isinstance(created, dict)
+        created = self._submit(reason="complete check")
         cmd_id = created["id"]
-        self.req_json("POST", f"/v1/requests/{cmd_id}/approve", auth=ADMIN)
-        _, _, detail = self.req_json("GET", f"/v1/requests/{cmd_id}", auth=AGENT)
-        assert isinstance(detail, dict)
-        token = detail["token"]
+        token = str(created["token"])
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{cmd_id}/approve", auth=ADMIN)[0], 200)
 
         # Unconsumed or unknown token -> 403.
         self.assertEqual(self.req_json("POST", "/v1/complete", {"token": token, "host": "host-a", "exit_code": 0, "duration_ms": 1})[0], 403)
         self.assertEqual(self.req_json("POST", "/v1/complete", {"token": "Z" * 43, "host": "host-a", "exit_code": 0, "duration_ms": 1})[0], 403)
 
         self.assertEqual(self.req_json("POST", "/v1/consume", {"token": token, "host": "host-a"})[0], 200)
-        # Wrong host -> 403.
         self.assertEqual(self.req_json("POST", "/v1/complete", {"token": token, "host": "other", "exit_code": 0, "duration_ms": 1})[0], 403)
 
         stdout_buf = io.StringIO()
         with redirect_stdout(stdout_buf):
             st, _, body = self.req_json("POST", "/v1/complete", {"token": token, "host": "host-a", "exit_code": 137, "duration_ms": 425})
         self.assertEqual((st, body), (200, {"id": cmd_id}))
-
-        # Replay -> 403.
         self.assertEqual(self.req_json("POST", "/v1/complete", {"token": token, "host": "host-a", "exit_code": 0, "duration_ms": 1})[0], 403)
 
         audit_evt = json.loads(stdout_buf.getvalue().splitlines()[0])
         self.assertEqual((audit_evt["action"], audit_evt["command_id"], audit_evt["exit_code"], audit_evt["duration_ms"]), ("complete", cmd_id, 137, 425))
 
-        _, _, after = self.req_json("GET", f"/v1/requests/{cmd_id}", auth=AGENT)
+        _, _, after = self.req_json("GET", f"/v1/tokens/{token}", auth=AGENT)
         assert isinstance(after, dict)
-        self.assertEqual((after["status"], after["exit_code"], after["duration_ms"]), ("approved", 137, 425))
+        self.assertEqual((after["status"], after["exit_code"], after["duration_ms"]), ("completed", 137, 425))
 
         # Concurrent /v1/complete allows exactly one 200.
-        _, _, race_req = self.req_json("POST", "/v1/requests", {"host": "host-a", "argv": ["id"]}, auth=AGENT)
-        assert isinstance(race_req, dict)
-        race_id = race_req["id"]
-        self.req_json("POST", f"/v1/requests/{race_id}/approve", auth=ADMIN)
-        _, _, race_detail = self.req_json("GET", f"/v1/requests/{race_id}", auth=AGENT)
-        assert isinstance(race_detail, dict)
-        race_token = race_detail["token"]
+        race_req = self._submit(reason="complete race")
+        race_token = str(race_req["token"])
+        self.assertEqual(self.req_json("POST", f"/v1/requests/{race_req['id']}/approve", auth=ADMIN)[0], 200)
         self.assertEqual(self.req_json("POST", "/v1/consume", {"token": race_token, "host": "host-a"})[0], 200)
         barrier = threading.Barrier(8)
 
@@ -404,13 +542,19 @@ class BrokerTest(unittest.TestCase):
             {"Origin": "https://evil.example"},
         ):
             with self.subTest(blocked=hdrs):
-                st, _, _ = self.req("POST", "/v1/requests", {"host": "host-a", "argv": ["id"]}, auth=AGENT, headers=hdrs)
+                st, _, _ = self.req(
+                    "POST",
+                    "/v1/requests",
+                    {"host": "host-a", "user": "root", "argv": ["id"], "reason": "csrf"},
+                    auth=AGENT,
+                    headers=hdrs,
+                )
                 self.assertEqual(st, 403)
 
         st, _, raw = self.req(
             "POST",
             "/v1/requests",
-            {"host": "host-a", "argv": ["id"]},
+            {"host": "host-a", "user": "root", "argv": ["id"], "reason": "csrf"},
             auth=AGENT,
             headers={
                 "Sec-Fetch-Site": "same-origin",

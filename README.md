@@ -83,7 +83,7 @@ Agents request elevated host execution (`(host, argv, reason)`) from `mpa`; an a
    ```bash
    docker compose up -d --build
    ```
-   Copy `.env.example` to `.env` if you want to override `DATABASE_URL`, `TOKEN_TTL_SECONDS`, or `LOKI_URL`.
+   Copy `.env.example` to `.env` if you want to override `DATABASE_URL`, `PENDING_TTL_SECONDS`, `APPROVED_TTL_SECONDS`, or `LOKI_URL`.
 2. Create an `admins` account (approves/denies requests) and an `agents` account (submits/polls requests):
    ```bash
    docker compose exec mpa python3 /app/app.py add-user admin admins
@@ -98,7 +98,8 @@ Agents request elevated host execution (`(host, argv, reason)`) from `mpa`; an a
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | `sqlite:////data/approvals.db` | SQLAlchemy URL (`sqlite:////...` or `mysql+pymysql://...`) |
-| `TOKEN_TTL_SECONDS` | `600` | Lifetime of an approved single-use token in seconds |
+| `PENDING_TTL_SECONDS` | `7200` | Lifetime of an unapproved pending request from minting in seconds |
+| `APPROVED_TTL_SECONDS` | `1800` | Lifetime of an approved single-use token from approval in seconds |
 | `LOKI_URL` | `""` | Optional Grafana Loki push endpoint for structured audit logs |
 
 Run the broker unit tests:
