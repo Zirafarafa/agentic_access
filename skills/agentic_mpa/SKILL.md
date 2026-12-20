@@ -29,7 +29,7 @@ Requires `AGENT_MPA_URL` and `AGENT_MPA_TOKEN` in the environment.
        "${AGENT_MPA_URL%/}/v1/requests"
    ```
    Optional fields: `"working_dir": "/abs/path"` (must exist on the target host) and `"files": [{"name": "patch.diff", "content": "..."}]` (UTF-8 text only, no `\x00` bytes; `.diff` attachments render visually for review).
-2. **Notify, Poll, or Withdraw:** Print request `id` and `${AGENT_MPA_URL%/}/`, then poll status via `schedule` every `2m–3m` (never shell `sleep`; UI/listing endpoints are `admins`-only):
+2. **Notify, Poll, or Withdraw:** Share a direct link to the request detail page (`${AGENT_MPA_URL%/}/requests/<id>`) along with the request `id`, then poll status via `schedule` every `2m–3m` (never shell `sleep`; UI/listing endpoints are `admins`-only):
    ```bash
    printf 'header = "Authorization: Bearer %s"\n' "$AGENT_MPA_TOKEN" | \
      curl -sf -K - "${AGENT_MPA_URL%/}/v1/tokens/<token>"
