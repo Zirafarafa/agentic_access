@@ -25,7 +25,7 @@ Add the collection subdirectory (`#/ansible`) to `requirements.yml` / `galaxy-re
 
 ```yaml
 collections:
-  - name: https://github.com/zirafarafa/agentic_access.git#/ansible
+  - name: https://github.com/Zirafarafa/agentic_access.git#/ansible
     type: git
     version: main
 ```
