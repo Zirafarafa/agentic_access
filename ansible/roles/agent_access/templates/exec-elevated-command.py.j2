@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Consume a single-use elevated execution token, stage files, run argv, and report completion."""
 
+from functools import partial
 import http.client
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import pwd
 import re
 import shutil
@@ -47,27 +48,8 @@ def _post_json(url: str, payload: dict[str, object], timeout: float) -> bytes:
         return response.read()
 
 
-def _validate_rel_path(raw_name: object) -> str:
-    if not isinstance(raw_name, str):
-        raise ValueError("file 'name' must be a string")
-    name = raw_name.strip()
-    if (
-        not name
-        or "\x00" in name
-        or any(ord(c) < 32 for c in name)
-        or "\\" in name
-        or name.startswith("/")
-        or name.endswith("/")
-    ):
-        raise ValueError(f"invalid file name: {raw_name!r}")
-    parts = PurePosixPath(name).parts
-    if not parts or any(p in ("", ".", "..") for p in parts):
-        raise ValueError(f"invalid file path segments: {raw_name!r}")
-    return "/".join(parts)
-
-
 def consume_token(broker_url: str, token: str, host: str, timeout: float) -> dict[str, Any]:
-    """Redeem token for host at broker_url and return validated execution payload."""
+    """Redeem token for host at broker_url and return the broker execution payload."""
     endpoint = f"{broker_url.rstrip('/')}/v1/consume"
     raw_body = _post_json(endpoint, {"token": token, "host": host}, timeout)
 
@@ -76,78 +58,33 @@ def consume_token(broker_url: str, token: str, host: str, timeout: float) -> dic
         raise ValueError("response body must be a JSON object")
 
     argv = data.get("argv")
-    if (
-        not isinstance(argv, list)
-        or not argv
-        or not all(isinstance(arg, str) for arg in argv)
-        or not argv[0]
-    ):
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv) or not argv[0]:
         raise ValueError("response 'argv' must be a non-empty list of strings")
-
-    user = data.get("user")
-    if not isinstance(user, str) or not user or any(c.isspace() for c in user):
-        raise ValueError("response 'user' must be a non-empty username without whitespace")
-
-    working_dir = data.get("working_dir")
-    if working_dir is not None:
-        if (
-            not isinstance(working_dir, str)
-            or not working_dir.startswith("/")
-            or "\x00" in working_dir
-            or ".." in PurePosixPath(working_dir).parts
-        ):
-            raise ValueError("response 'working_dir' must be null or a normalized absolute path")
-
-    raw_files = data.get("files", [])
-    if not isinstance(raw_files, list):
-        raise ValueError("response 'files' must be a list")
-
-    parsed_files: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for item in raw_files:
-        if not isinstance(item, dict):
-            raise ValueError("each file entry must be an object")
-        name = _validate_rel_path(item.get("name"))
-        content = item.get("content")
-        if not isinstance(content, str) or "\x00" in content:
-            raise ValueError(f"invalid text content for {name!r}")
-        if name in seen:
-            raise ValueError(f"duplicate file name: {name!r}")
-        seen.add(name)
-        parsed_files.append((name, content))
-
-    return {
-        "argv": argv,
-        "user": user,
-        "working_dir": working_dir,
-        "files": parsed_files,
-    }
+    if not isinstance(data.get("user"), str) or not data["user"]:
+        raise ValueError("response 'user' must be a non-empty string")
+    return data
 
 
-def _chown_if_needed(path: Path, uid: int, gid: int) -> None:
-    st = path.stat()
-    if st.st_uid != uid or st.st_gid != gid:
-        os.chown(path, uid, gid)
-
-
-def _stage_files(tmpdir: Path, files: list[tuple[str, str]], uid: int, gid: int) -> None:
+def _stage_files(tmpdir: Path, files: list[dict[str, str]], uid: int, gid: int, need_chown: bool) -> None:
     os.chmod(tmpdir, 0o700)
-    _chown_if_needed(tmpdir, uid, gid)
-    root_resolved = tmpdir.resolve()
+    if need_chown:
+        os.chown(tmpdir, uid, gid)
+    root = tmpdir.resolve()
 
-    for rel_path, content in files:
-        cur = tmpdir
-        parts = PurePosixPath(rel_path).parts
-        for part in parts[:-1]:
+    for entry in files:
+        target = (tmpdir / entry["name"]).resolve()
+        if not target.is_relative_to(root) or target == root:
+            raise ValueError(f"invalid staged path: {entry['name']!r}")
+        cur = root
+        for part in target.parent.relative_to(root).parts:
             cur = cur / part
             cur.mkdir(mode=0o700, exist_ok=True)
-            _chown_if_needed(cur, uid, gid)
-        target = cur / parts[-1]
-        if not target.resolve().is_relative_to(root_resolved):
-            raise ValueError(f"staged path escapes tmpdir: {rel_path!r}")
-        target.write_text(content, encoding="utf-8")
+            if need_chown:
+                os.chown(cur, uid, gid)
+        target.write_text(entry["content"], encoding="utf-8")
         os.chmod(target, 0o600)
-        _chown_if_needed(target, uid, gid)
+        if need_chown:
+            os.chown(target, uid, gid)
 
 
 def _run_payload(payload: dict[str, Any]) -> int:
@@ -159,16 +96,14 @@ def _run_payload(payload: dict[str, Any]) -> int:
             print(f"error: unknown target user: {payload['user']}", file=sys.stderr)
             return 1
 
-        _stage_files(tmpdir, payload["files"], pw.pw_uid, pw.pw_gid)
+        need_switch = pw.pw_uid != os.geteuid() or pw.pw_gid != os.getegid()
+        _stage_files(tmpdir, payload.get("files") or [], pw.pw_uid, pw.pw_gid, need_switch)
 
-        working_dir = payload["working_dir"]
-        if working_dir is not None:
-            if not Path(working_dir).is_dir():
-                print(f"error: working directory does not exist: {working_dir}", file=sys.stderr)
-                return 1
-            run_cwd = working_dir
-        else:
-            run_cwd = str(tmpdir)
+        working_dir = payload.get("working_dir")
+        if working_dir is not None and not os.path.isdir(working_dir):
+            print(f"error: working directory does not exist: {working_dir}", file=sys.stderr)
+            return 1
+        run_cwd = working_dir or str(tmpdir)
 
         tmpdir_str = str(tmpdir)
         cmd_argv = [arg.replace("$TMPDIR", tmpdir_str) for arg in payload["argv"]]
@@ -180,16 +115,17 @@ def _run_payload(payload: dict[str, Any]) -> int:
             "TMPDIR": tmpdir_str,
         }
         id_kwargs: dict[str, Any] = {}
-        if pw.pw_uid != os.geteuid() or pw.pw_gid != os.getegid():
+        if need_switch:
             id_kwargs = {
                 "user": pw.pw_uid,
                 "group": pw.pw_gid,
                 "extra_groups": os.getgrouplist(pw.pw_name, pw.pw_gid),
             }
 
-        proc = subprocess.run(cmd_argv, cwd=run_cwd, env=env, check=False, **id_kwargs)
+        # Enforce directory permissions as the target user after UID/GID drop.
+        proc = subprocess.run(cmd_argv, env=env, preexec_fn=partial(os.chdir, run_cwd), check=False, **id_kwargs)
         return proc.returncode if proc.returncode >= 0 else 128 + (-proc.returncode)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"error: exec failed: {exc}", file=sys.stderr)
         return 1
     finally:
