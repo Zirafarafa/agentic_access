@@ -8,7 +8,7 @@ import getpass
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
@@ -30,21 +30,34 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
     case,
     create_engine,
     event,
+    func,
     insert,
     select,
     update,
 )
 from sqlalchemy.engine import Engine, RowMapping, make_url
-from werkzeug.exceptions import BadRequest
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 DEFAULT_DATABASE_URL = "sqlite:////data/approvals.db"
-TOKEN_TTL_SECONDS = int(os.environ.get("TOKEN_TTL_SECONDS", 600))
+PENDING_TTL_SECONDS = int(os.environ.get("PENDING_TTL_SECONDS", 7200))
+APPROVED_TTL_SECONDS = int(os.environ.get("APPROVED_TTL_SECONDS", 1800))
+VALID_STATUSES = (
+    "pending",
+    "approved",
+    "denied",
+    "withdrawn",
+    "cancelled",
+    "expired",
+    "consumed",
+    "completed",
+)
 
 metadata = MetaData()
 
@@ -61,36 +74,53 @@ commands = Table(
     "commands",
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("token_hash", String(64), nullable=False, unique=True),
+    Column("token_prefix", String(12), nullable=False),
     Column("host", String(255), nullable=False),
+    Column("target_user", String(255), nullable=False),
+    Column("working_dir", Text, nullable=True),
     Column("argv_json", Text, nullable=False),
-    Column("reason", Text, nullable=False, default=""),
+    Column("reason", Text, nullable=False),
     Column("requested_by", String(255), ForeignKey("users.username"), nullable=False),
     Column("created_at", Integer, nullable=False),
+    Column("pending_expires_at", Integer, nullable=False),
     Column("status", String(16), nullable=False),
     Column("decided_by", String(255), ForeignKey("users.username"), nullable=True),
     Column("decided_at", Integer, nullable=True),
     Column("decision_reason", Text, nullable=True),
-    Column("token_hash", String(64), nullable=True, unique=True),
-    Column("token_once", String(128), nullable=True),
-    Column("expires_at", Integer, nullable=True),
+    Column("approved_expires_at", Integer, nullable=True),
     Column("used_at", Integer, nullable=True),
     Column("exit_code", Integer, nullable=True),
     Column("duration_ms", Integer, nullable=True),
-    CheckConstraint("status IN ('pending', 'approved', 'denied')", name="ck_commands_status"),
+    CheckConstraint(f"status IN {VALID_STATUSES!r}", name="ck_commands_status"),
+)
+
+command_files = Table(
+    "command_files",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("command_id", Integer, ForeignKey("commands.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("filename", String(255), nullable=False),
+    Column("content", Text, nullable=False),
+    UniqueConstraint("command_id", "filename", name="uq_command_files_name"),
 )
 
 _COMMAND_COLUMNS = (
     commands.c.id,
+    commands.c.token_prefix,
     commands.c.host,
+    commands.c.target_user,
+    commands.c.working_dir,
     commands.c.argv_json,
     commands.c.reason,
     commands.c.requested_by,
     commands.c.created_at,
+    commands.c.pending_expires_at,
     commands.c.status,
     commands.c.decided_by,
     commands.c.decided_at,
     commands.c.decision_reason,
-    commands.c.expires_at,
+    commands.c.approved_expires_at,
     commands.c.used_at,
     commands.c.exit_code,
     commands.c.duration_ms,
@@ -108,7 +138,7 @@ body{font-family:system-ui,sans-serif;margin:1rem;background:#f8f9fa;color:#1a1a
 h1{font-size:1.35rem;margin:0 0 .35rem}
 h2{font-size:1.1rem;margin:1.25rem 0 .6rem}
 form.submit{background:#fff;border:1px solid #ddd;border-radius:6px;padding:.75rem;margin-bottom:1rem;display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}
-form.submit label{display:flex;flex-direction:column;font-size:.85rem;gap:.2rem;flex:1 1 12rem}
+form.submit label{display:flex;flex-direction:column;font-size:.85rem;gap:.2rem;flex:1 1 11rem}
 input,button{padding:.5rem .65rem;border:1px solid #bbb;border-radius:4px;font-size:.95rem}
 button{cursor:pointer;font-weight:600}
 button.approve{background:#1e7e34;border-color:#1e7e34;color:#fff}
@@ -125,8 +155,8 @@ button.deny{background:#c82333;border-color:#c82333;color:#fff}
 table{width:100%;border-collapse:collapse;background:#fff;font-size:.88rem}
 th,td{border:1px solid #ddd;padding:.45rem .55rem;text-align:left;vertical-align:top}
 th{background:#f1f3f5}
-tr.status-approved{background:#f3faf4}
-tr.status-denied{background:#fdf3f4}
+tr.status-approved,tr.status-completed{background:#f3faf4}
+tr.status-denied,tr.status-cancelled,tr.status-withdrawn,tr.status-expired{background:#fdf3f4}
 code{word-break:break-word}
 .empty{background:#fff;border:1px solid #ddd;border-radius:6px;padding:.75rem;color:#555}
 @media (max-width:760px){
@@ -151,8 +181,10 @@ code{word-break:break-word}
 <p>Signed in as <strong>{{ user.username }}</strong> ({{ user.grp }})</p>
 <form class="submit" method="post" action="/v1/requests">
   <label>Host<input type="text" name="host" required></label>
+  <label>User<input type="text" name="user" value="root" required></label>
+  <label>Working Dir<input type="text" name="working_dir" placeholder="optional"></label>
   <label>Argv<input type="text" name="argv" required></label>
-  <label>Reason<input type="text" name="reason"></label>
+  <label>Reason<input type="text" name="reason" required></label>
   <button type="submit">Submit Request</button>
 </form>
 {% set pending_cmds = commands | selectattr("status", "equalto", "pending") | list %}
@@ -163,15 +195,15 @@ code{word-break:break-word}
   {% for cmd in pending_cmds %}
   <div class="card">
     <div class="card-head">
-      <span><strong>#{{ cmd.id }}</strong> on <code>{{ cmd.host }}</code></span>
-      <span>by {{ cmd.requested_by }} · {{ cmd.created_at | fmt_ts }}</span>
+      <span><strong>#{{ cmd.id }}</strong> ({{ cmd.token_prefix }}) <code>{{ cmd.user }}@{{ cmd.host }}</code></span>
+      <span>by {{ cmd.requested_by }} · {{ cmd.created_at | fmt_ts }} · expires {{ cmd.pending_expires_at | fmt_ts }}</span>
     </div>
-    <div class="card-cmd"><code>{{ cmd.argv_json }}</code></div>
-    {% if cmd.reason %}<div class="card-meta"><strong>Reason:</strong> {{ cmd.reason }}</div>{% endif %}
+    <div class="card-cmd"><code>{{ cmd.argv | tojson }}</code>{% if cmd.working_dir %} in <code>{{ cmd.working_dir }}</code>{% endif %}</div>
+    <div class="card-meta"><strong>Reason:</strong> {{ cmd.reason }} · <strong>Files:</strong> {{ cmd.file_count }}</div>
     {% if user.grp == 'admins' %}
     <div class="card-actions">
       <form method="post" action="/v1/requests/{{ cmd.id }}/approve"><button type="submit" class="approve">Approve</button></form>
-      <form class="deny-form" method="post" action="/v1/requests/{{ cmd.id }}/deny"><input type="text" name="reason" placeholder="Deny reason (optional)"><button type="submit" class="deny">Deny</button></form>
+      <form class="deny-form" method="post" action="/v1/requests/{{ cmd.id }}/deny"><input type="text" name="reason" placeholder="Deny reason (required)" required><button type="submit" class="deny">Deny</button></form>
     </div>
     {% endif %}
   </div>
@@ -185,24 +217,28 @@ code{word-break:break-word}
 <table>
   <thead>
     <tr>
-      <th>ID</th><th>Status</th><th>Host</th><th>Argv</th><th>Reason</th>
-      <th>Requested By</th><th>Created</th><th>Decided</th><th>Expires At</th><th>Used At</th><th>Outcome</th>
+      <th>ID</th><th>Token</th><th>Status</th><th>Target</th><th>Working Dir</th><th>Argv</th><th>Files</th><th>Reason</th>
+      <th>Requested By</th><th>Created</th><th>Decided</th><th>Expires At</th><th>Used At</th><th>Outcome</th><th>Action</th>
     </tr>
   </thead>
   <tbody>
     {% for cmd in history_cmds %}
     <tr class="status-{{ cmd.status }}">
       <td data-label="ID">{{ cmd.id }}</td>
+      <td data-label="Token"><code>{{ cmd.token_prefix }}</code></td>
       <td data-label="Status">{{ cmd.status }}</td>
-      <td data-label="Host"><code>{{ cmd.host }}</code></td>
-      <td data-label="Argv"><code>{{ cmd.argv_json }}</code></td>
+      <td data-label="Target"><code>{{ cmd.user }}@{{ cmd.host }}</code></td>
+      <td data-label="Working Dir"><code>{{ cmd.working_dir or '$TMPDIR' }}</code></td>
+      <td data-label="Argv"><code>{{ cmd.argv | tojson }}</code></td>
+      <td data-label="Files">{{ cmd.file_count }}</td>
       <td data-label="Reason">{{ cmd.reason }}</td>
       <td data-label="Requested By">{{ cmd.requested_by }}</td>
       <td data-label="Created">{{ cmd.created_at | fmt_ts }}</td>
       <td data-label="Decided">{{ (cmd.decided_by ~ ' @ ' ~ (cmd.decided_at | fmt_ts)) if cmd.decided_by else '-' }}{% if cmd.decision_reason %} — {{ cmd.decision_reason }}{% endif %}</td>
-      <td data-label="Expires At">{{ cmd.expires_at | fmt_ts }}</td>
+      <td data-label="Expires At">{{ (cmd.approved_expires_at or cmd.pending_expires_at) | fmt_ts }}</td>
       <td data-label="Used At">{{ cmd.used_at | fmt_ts }}</td>
       <td data-label="Outcome">{{ ('exit ' ~ cmd.exit_code ~ ' · ' ~ cmd.duration_ms ~ 'ms') if (cmd.exit_code is not none and cmd.duration_ms is not none) else '—' }}</td>
+      <td data-label="Action">{% if user.grp == 'admins' and cmd.status == 'approved' %}<form method="post" action="/v1/requests/{{ cmd.id }}/cancel"><button type="submit" class="deny">Cancel</button></form>{% else %}-{% endif %}</td>
     </tr>
     {% endfor %}
   </tbody>
@@ -224,7 +260,7 @@ setInterval(() => {
 </html>"""
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 65536
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 auth = HTTPBasicAuth(realm="Agent Elevated Exec")
@@ -397,33 +433,55 @@ def _auth_error(status: int) -> tuple[Response, int] | tuple[Response, int, dict
     return jsonify(error=msg), 401, {"WWW-Authenticate": auth.authenticate_header()}
 
 
-def _serialize(row: RowMapping, now: int | None = None) -> dict[str, Any]:
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _expire_stale(conn: Any, now: int) -> None:
+    """Persist overdue pending and approved expirations without a background loop."""
+    conn.execute(
+        update(commands)
+        .where(commands.c.status == "pending", commands.c.pending_expires_at <= now)
+        .values(status="expired")
+    )
+    conn.execute(
+        update(commands)
+        .where(commands.c.status == "approved", commands.c.approved_expires_at <= now)
+        .values(status="expired")
+    )
+
+
+def _serialize(
+    row: RowMapping,
+    *,
+    file_count: int | None = None,
+    files: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     item: dict[str, Any] = {
         "id": row["id"],
+        "token_prefix": row["token_prefix"],
         "host": row["host"],
+        "user": row["target_user"],
+        "working_dir": row["working_dir"],
         "argv": json.loads(row["argv_json"]),
         "reason": row["reason"],
         "requested_by": row["requested_by"],
         "created_at": row["created_at"],
+        "pending_expires_at": row["pending_expires_at"],
         "status": row["status"],
         "decided_by": row["decided_by"],
         "decided_at": row["decided_at"],
         "decision_reason": row["decision_reason"],
-        "expires_at": row["expires_at"],
+        "approved_expires_at": row["approved_expires_at"],
         "used_at": row["used_at"],
         "exit_code": row["exit_code"],
         "duration_ms": row["duration_ms"],
     }
-    if (
-        now is not None
-        and "token_once" in row
-        and row["status"] == "approved"
-        and row["used_at"] is None
-        and row["expires_at"] is not None
-        and row["expires_at"] > now
-        and row["token_once"] is not None
-    ):
-        item["token"] = row["token_once"]
+    if files is not None:
+        item["files"] = files
+        item["file_count"] = len(files)
+    elif file_count is not None:
+        item["file_count"] = file_count
     return item
 
 
@@ -431,11 +489,72 @@ def _prefers_html() -> bool:
     return request.accept_mimetypes["text/html"] > request.accept_mimetypes["application/json"]
 
 
-def _valid_host(raw: Any) -> str | None:
+def _valid_ident(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
-    host = raw.strip()
-    return host if host and not any(c.isspace() for c in host) else None
+    val = raw.strip()
+    if not val or "\x00" in val or any(c.isspace() for c in val):
+        return None
+    return val
+
+
+def _parse_working_dir(raw: Any) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str):
+        return None, "working_dir must be a string"
+    wd = raw.strip()
+    if not wd:
+        return None, None
+    if "\x00" in wd or not wd.startswith("/") or ".." in PurePosixPath(wd).parts:
+        return None, "working_dir must be an absolute path without '..'"
+    return wd, None
+
+
+def _parse_files(raw: Any) -> tuple[list[tuple[str, str]] | None, str | None]:
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list):
+        return None, "files must be a list"
+
+    parsed: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            return None, "each file must be an object with 'name' and 'content'"
+        raw_name = item.get("name")
+        content = item.get("content")
+        if not isinstance(raw_name, str) or not isinstance(content, str):
+            return None, "file 'name' and 'content' must be strings"
+
+        name = raw_name.strip()
+        if (
+            not name
+            or "\x00" in name
+            or any(ord(c) < 32 for c in name)
+            or "\\" in name
+            or name.startswith("/")
+            or name.endswith("/")
+        ):
+            return None, f"invalid file name: {raw_name!r}"
+        parts = PurePosixPath(name).parts
+        if not parts or any(p in ("", ".", "..") for p in parts):
+            return None, f"invalid file path segments: {raw_name!r}"
+        norm = "/".join(parts)
+        if len(norm.encode("utf-8")) > 255 or norm in seen:
+            return None, f"invalid or duplicate file name: {raw_name!r}"
+
+        if "\x00" in content:
+            return None, f"binary content is not allowed in {norm!r}"
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            return None, f"non-UTF-8 content is not allowed in {norm!r}"
+
+        seen.add(norm)
+        parsed.append((norm, content))
+
+    return parsed, None
 
 
 def _parse_json_object() -> tuple[dict[str, Any] | None, tuple[Response, int] | None]:
@@ -448,14 +567,54 @@ def _parse_json_object() -> tuple[dict[str, Any] | None, tuple[Response, int] | 
     return payload, None
 
 
-def _list_command_rows() -> Sequence[RowMapping]:
+def _parse_reason_from_request() -> tuple[str | None, tuple[Response, int] | None]:
+    if request.mimetype == "application/x-www-form-urlencoded":
+        raw_reason: Any = request.form.get("reason", "")
+    elif request.mimetype == "application/json":
+        payload, err = _parse_json_object()
+        if err is not None:
+            return None, err
+        assert payload is not None
+        raw_reason = payload.get("reason", "")
+    else:
+        raw_reason = ""
+    if not isinstance(raw_reason, str):
+        return None, (jsonify(error="reason must be a string"), 400)
+    return raw_reason.strip(), None
+
+
+def _load_file_counts(conn: Any, command_ids: Sequence[int]) -> dict[int, int]:
+    if not command_ids:
+        return {}
+    rows = conn.execute(
+        select(command_files.c.command_id, func.count().label("cnt"))
+        .where(command_files.c.command_id.in_(command_ids))
+        .group_by(command_files.c.command_id)
+    ).all()
+    return {row.command_id: int(row.cnt) for row in rows}
+
+
+def _load_files(conn: Any, command_id: int) -> list[dict[str, str]]:
+    rows = conn.execute(
+        select(command_files.c.filename, command_files.c.content)
+        .where(command_files.c.command_id == command_id)
+        .order_by(command_files.c.id.asc())
+    ).all()
+    return [{"name": row.filename, "content": row.content} for row in rows]
+
+
+def _list_serialized_commands() -> list[dict[str, Any]]:
+    now = int(time.time())
     stmt = (
         select(*_COMMAND_COLUMNS)
         .order_by(case((commands.c.status == "pending", 0), else_=1), commands.c.id.desc())
         .limit(100)
     )
-    with _get_engine().connect() as conn:
-        return conn.execute(stmt).mappings().all()
+    with _get_engine().begin() as conn:
+        _expire_stale(conn, now)
+        rows = conn.execute(stmt).mappings().all()
+        counts = _load_file_counts(conn, [r["id"] for r in rows])
+    return [_serialize(r, file_count=counts.get(r["id"], 0)) for r in rows]
 
 
 @app.before_request
@@ -478,30 +637,46 @@ def _csrf_check() -> tuple[Response, int] | None:
     return None
 
 
+@app.errorhandler(RequestEntityTooLarge)
+def _handle_too_large(_exc: RequestEntityTooLarge) -> tuple[Response, int]:
+    return jsonify(error="request payload too large"), 413
+
+
 @app.get("/")
 @auth.login_required
 def dashboard() -> str:
-    return render_template_string(DASHBOARD_HTML, user=auth.current_user(), commands=_list_command_rows())
+    return render_template_string(DASHBOARD_HTML, user=auth.current_user(), commands=_list_serialized_commands())
 
 
 @app.get("/v1/requests")
 @auth.login_required
 def list_requests() -> Response:
-    return jsonify([_serialize(row) for row in _list_command_rows()])
+    return jsonify(_list_serialized_commands())
+
+
+def _get_detail_by(where_clause: Any) -> tuple[Response, int] | Response:
+    now = int(time.time())
+    with _get_engine().begin() as conn:
+        _expire_stale(conn, now)
+        row = conn.execute(select(*_COMMAND_COLUMNS).where(where_clause)).mappings().first()
+        if row is None:
+            return jsonify(error="request not found"), 404
+        files = _load_files(conn, row["id"])
+    return jsonify(_serialize(row, files=files))
 
 
 @app.get("/v1/requests/<int:cmd_id>")
 @auth.login_required
 def get_request(cmd_id: int) -> tuple[Response, int] | Response:
-    with _get_engine().connect() as conn:
-        row = (
-            conn.execute(select(*_COMMAND_COLUMNS, commands.c.token_once).where(commands.c.id == cmd_id))
-            .mappings()
-            .first()
-        )
-    if row is None:
-        return jsonify(error="request not found"), 404
-    return jsonify(_serialize(row, now=int(time.time())))
+    return _get_detail_by(commands.c.id == cmd_id)
+
+
+@app.get("/v1/tokens/<token>")
+@auth.login_required
+def get_token_status(token: str) -> tuple[Response, int] | Response:
+    if not TOKEN_RE.fullmatch(token):
+        return jsonify(error="invalid token format"), 400
+    return _get_detail_by(commands.c.token_hash == _token_hash(token))
 
 
 @app.post("/v1/requests")
@@ -509,8 +684,11 @@ def get_request(cmd_id: int) -> tuple[Response, int] | Response:
 def create_request() -> tuple[Response, int] | Response:
     if request.mimetype == "application/x-www-form-urlencoded":
         raw_host = request.form.get("host", "")
+        raw_user = request.form.get("user", "")
+        raw_working_dir: Any = request.form.get("working_dir")
         raw_argv_str = request.form.get("argv", "")
         raw_reason: Any = request.form.get("reason", "")
+        raw_files: Any = None
         try:
             raw_argv = json.loads(raw_argv_str) if raw_argv_str.lstrip().startswith("[") else shlex.split(raw_argv_str)
         except (json.JSONDecodeError, ValueError):
@@ -521,14 +699,23 @@ def create_request() -> tuple[Response, int] | Response:
             return err
         assert payload is not None
         raw_host = payload.get("host")
+        raw_user = payload.get("user")
+        raw_working_dir = payload.get("working_dir")
         raw_argv = payload.get("argv")
         raw_reason = payload.get("reason")
+        raw_files = payload.get("files")
     else:
         return jsonify(error="unsupported content type"), 415
 
-    host = _valid_host(raw_host)
+    host = _valid_ident(raw_host)
     if host is None:
         return jsonify(error="host must be a non-empty hostname without whitespace"), 400
+    target_user = _valid_ident(raw_user)
+    if target_user is None:
+        return jsonify(error="user must be a non-empty username without whitespace"), 400
+    working_dir, wd_err = _parse_working_dir(raw_working_dir)
+    if wd_err is not None:
+        return jsonify(error=wd_err), 400
     if (
         not isinstance(raw_argv, list)
         or not raw_argv
@@ -536,36 +723,100 @@ def create_request() -> tuple[Response, int] | Response:
         or not raw_argv[0].strip()
     ):
         return jsonify(error="argv must be a non-empty list of strings with non-empty argv[0]"), 400
-
-    reason = "" if raw_reason is None else raw_reason
-    if not isinstance(reason, str):
-        return jsonify(error="reason must be a string"), 400
+    if not isinstance(raw_reason, str) or not raw_reason.strip():
+        return jsonify(error="reason must be a non-empty string"), 400
+    reason = raw_reason.strip()
+    parsed_files, file_err = _parse_files(raw_files)
+    if file_err is not None:
+        return jsonify(error=file_err), 400
+    assert parsed_files is not None
 
     user = auth.current_user()
     assert user is not None
-    ts = int(time.time())
+    now = int(time.time())
+    token = secrets.token_urlsafe(32)
     with _get_engine().begin() as conn:
         res = conn.execute(
             insert(commands).values(
+                token_hash=_token_hash(token),
+                token_prefix=token[:8],
                 host=host,
+                target_user=target_user,
+                working_dir=working_dir,
                 argv_json=json.dumps(raw_argv),
                 reason=reason,
                 requested_by=user.username,
-                created_at=ts,
+                created_at=now,
+                pending_expires_at=now + PENDING_TTL_SECONDS,
                 status="pending",
             )
         )
         cmd_id = res.inserted_primary_key[0]
+        if parsed_files:
+            conn.execute(
+                insert(command_files),
+                [{"command_id": cmd_id, "filename": name, "content": content} for name, content in parsed_files],
+            )
         row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.id == cmd_id)).mappings().one()
-    _audit(user.username, "request", row["id"], host=host, argv=raw_argv, reason=reason)
+        files = _load_files(conn, cmd_id)
+
+    _audit(
+        user.username,
+        "request",
+        cmd_id,
+        host=host,
+        user=target_user,
+        working_dir=working_dir,
+        argv=raw_argv,
+        reason=reason,
+        file_count=len(parsed_files),
+    )
 
     if _prefers_html():
         return redirect("/", code=303)
-    return jsonify(_serialize(row)), 201
+    return jsonify({**_serialize(row, files=files), "token": token}), 201
+
+
+@app.post("/v1/tokens/<token>/withdraw")
+@auth.login_required
+def withdraw_token(token: str) -> tuple[Response, int] | Response:
+    if not TOKEN_RE.fullmatch(token):
+        return jsonify(error="invalid token format"), 400
+
+    user = auth.current_user()
+    assert user is not None
+    now = int(time.time())
+    th = _token_hash(token)
+
+    with _get_engine().begin() as conn:
+        _expire_stale(conn, now)
+        existing = (
+            conn.execute(select(commands.c.id, commands.c.status, commands.c.requested_by, commands.c.host).where(commands.c.token_hash == th).with_for_update())
+            .mappings()
+            .first()
+        )
+        if existing is None:
+            return jsonify(error="request not found"), 404
+        if existing["requested_by"] != user.username and user.grp != "admins":
+            return jsonify(error="only requester or admin can withdraw pending request"), 403
+        if existing["status"] != "pending":
+            return jsonify(error=f"request is already {existing['status']}"), 409
+
+        conn.execute(
+            update(commands)
+            .where(commands.c.id == existing["id"], commands.c.status == "pending")
+            .values(status="withdrawn", decided_by=user.username, decided_at=now)
+        )
+        row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.id == existing["id"])).mappings().one()
+        files = _load_files(conn, existing["id"])
+
+    _audit(user.username, "withdraw", existing["id"], host=existing["host"])
+    return jsonify(_serialize(row, files=files))
 
 
 @app.post("/v1/requests/<int:cmd_id>/approve", defaults={"action": "approve"})
 @app.post("/v1/requests/<int:cmd_id>/deny", defaults={"action": "deny"})
+@app.post("/v1/requests/<int:cmd_id>/cancel", defaults={"action": "cancel"})
 @auth.login_required(role="admins")
 def decide_request(cmd_id: int, action: str) -> tuple[Response, int] | Response:
     user = auth.current_user()
@@ -573,67 +824,50 @@ def decide_request(cmd_id: int, action: str) -> tuple[Response, int] | Response:
     now = int(time.time())
 
     decision_reason: str | None = None
-    if action == "deny":
-        if request.mimetype == "application/x-www-form-urlencoded":
-            raw_reason: Any = request.form.get("reason", "")
-        elif request.mimetype == "application/json":
-            payload, err = _parse_json_object()
-            if err is not None:
-                return err
-            assert payload is not None
-            raw_reason = payload.get("reason", "")
-        else:
-            raw_reason = ""
-        if not isinstance(raw_reason, str):
-            return jsonify(error="reason must be a string"), 400
-        decision_reason = raw_reason.strip() or None
+    if action in ("deny", "cancel"):
+        parsed_reason, err = _parse_reason_from_request()
+        if err is not None:
+            return err
+        assert parsed_reason is not None
+        if action == "deny" and not parsed_reason:
+            return jsonify(error="deny reason must be non-empty"), 400
+        decision_reason = parsed_reason or None
 
+    expected_status = "approved" if action == "cancel" else "pending"
+    new_status = {"approve": "approved", "deny": "denied", "cancel": "cancelled"}[action]
+    values: dict[str, Any] = {
+        "status": new_status,
+        "decided_by": user.username,
+        "decided_at": now,
+        "decision_reason": decision_reason,
+    }
     if action == "approve":
-        status = "approved"
-        expires_at: int | None = now + TOKEN_TTL_SECONDS
-        token: str | None = secrets.token_urlsafe(32)
-        token_hash: str | None = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    else:
-        status = "denied"
-        expires_at = None
-        token = None
-        token_hash = None
+        values["approved_expires_at"] = now + APPROVED_TTL_SECONDS
 
     with _get_engine().begin() as conn:
-        res = conn.execute(
-            update(commands)
-            .where(commands.c.id == cmd_id, commands.c.status == "pending")
-            .values(
-                status=status,
-                decided_by=user.username,
-                decided_at=now,
-                decision_reason=decision_reason,
-                token_hash=token_hash,
-                token_once=token,
-                expires_at=expires_at,
-            )
-        )
+        _expire_stale(conn, now)
+        where_clauses = [commands.c.id == cmd_id, commands.c.status == expected_status]
+        if action == "cancel":
+            where_clauses.append(commands.c.used_at.is_(None))
+        res = conn.execute(update(commands).where(*where_clauses).values(**values))
         if res.rowcount != 1:
-            existing = (
-                conn.execute(select(commands.c.status).where(commands.c.id == cmd_id).with_for_update())
-                .mappings()
-                .first()
-            )
+            existing = conn.execute(select(commands.c.status).where(commands.c.id == cmd_id)).mappings().first()
             if existing is None:
                 return jsonify(error="request not found"), 404
             return jsonify(error=f"request is already {existing['status']}"), 409
         row = conn.execute(select(*_COMMAND_COLUMNS).where(commands.c.id == cmd_id)).mappings().one()
+        files = _load_files(conn, cmd_id)
 
     detail: dict[str, Any] = {"host": row["host"]}
-    if expires_at is not None:
-        detail["expires_at"] = expires_at
+    if action == "approve":
+        detail["approved_expires_at"] = row["approved_expires_at"]
     if decision_reason is not None:
         detail["reason"] = decision_reason
     _audit(user.username, action, cmd_id, **detail)
 
     if _prefers_html():
         return redirect("/", code=303)
-    return jsonify(_serialize(row))
+    return jsonify(_serialize(row, files=files))
 
 
 def _parse_token_host() -> tuple[tuple[dict[str, Any], str, str] | None, tuple[Response, int] | None]:
@@ -646,7 +880,7 @@ def _parse_token_host() -> tuple[tuple[dict[str, Any], str, str] | None, tuple[R
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         return None, (jsonify(error="invalid token format"), 400)
 
-    host = _valid_host(payload.get("host"))
+    host = _valid_ident(payload.get("host"))
     if host is None:
         return None, (jsonify(error="host must be a non-empty hostname without whitespace"), 400)
 
@@ -662,38 +896,73 @@ def consume_token() -> tuple[Response, int] | Response:
     _, token, host = parsed
 
     now = int(time.time())
-    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    th = _token_hash(token)
     actor = f"host:{host}"
-    consumed: tuple[int, list[str]] | None = None
+    deny_cmd_id: int | None = None
+    deny_reason = "unknown_token"
+    deny_extra: dict[str, Any] = {}
+    consumed_payload: dict[str, Any] | None = None
+    consumed_id: int | None = None
+
     with _get_engine().begin() as conn:
-        stmt = (
-            select(commands.c.id, commands.c.argv_json)
-            .where(
-                commands.c.token_hash == token_hash,
-                commands.c.host == host,
-                commands.c.status == "approved",
-                commands.c.used_at.is_(None),
-                commands.c.expires_at > now,
+        _expire_stale(conn, now)
+        row = (
+            conn.execute(
+                select(
+                    commands.c.id,
+                    commands.c.host,
+                    commands.c.target_user,
+                    commands.c.working_dir,
+                    commands.c.argv_json,
+                    commands.c.status,
+                    commands.c.used_at,
+                )
+                .where(commands.c.token_hash == th)
+                .with_for_update()
             )
-            .with_for_update()
+            .mappings()
+            .first()
         )
-        row = conn.execute(stmt).first()
         if row is not None:
-            res = conn.execute(
-                update(commands)
-                .where(commands.c.id == row.id, commands.c.used_at.is_(None))
-                .values(used_at=now, token_once=None)
-            )
-            if res.rowcount == 1:
-                consumed = (row.id, json.loads(row.argv_json))
+            deny_cmd_id = row["id"]
+            if row["status"] != "approved":
+                deny_reason = row["status"]
+            elif row["used_at"] is not None:
+                deny_reason = "consumed"
+            elif row["host"] != host:
+                deny_reason = "host_mismatch"
+                deny_extra["target_host"] = row["host"]
+            else:
+                res = conn.execute(
+                    update(commands)
+                    .where(commands.c.id == row["id"], commands.c.status == "approved", commands.c.used_at.is_(None))
+                    .values(status="consumed", used_at=now)
+                )
+                if res.rowcount == 1:
+                    consumed_id = row["id"]
+                    consumed_payload = {
+                        "argv": json.loads(row["argv_json"]),
+                        "user": row["target_user"],
+                        "working_dir": row["working_dir"],
+                        "files": _load_files(conn, row["id"]),
+                    }
+                else:
+                    deny_reason = "consumed"
 
-    if consumed is not None:
-        cmd_id, argv = consumed
-        _audit(actor, "consume", cmd_id, host=host, argv=argv)
-        return jsonify(argv=argv)
+    if consumed_payload is not None and consumed_id is not None:
+        _audit(
+            actor,
+            "consume",
+            consumed_id,
+            host=host,
+            user=consumed_payload["user"],
+            working_dir=consumed_payload["working_dir"],
+            argv=consumed_payload["argv"],
+        )
+        return jsonify(consumed_payload)
 
-    _audit(actor, "consume_denied", None, host=host)
-    return jsonify(error="token invalid, expired, used, or host mismatch"), 403
+    _audit(actor, "consume_denied", deny_cmd_id, host=host, reason=deny_reason, **deny_extra)
+    return jsonify(error=f"token rejected: {deny_reason}"), 403
 
 
 @app.post("/v1/complete")
@@ -712,21 +981,21 @@ def complete_command() -> tuple[Response, int] | Response:
     if not isinstance(duration_ms, int) or isinstance(duration_ms, bool) or not (0 <= duration_ms <= 2**31 - 1):
         return jsonify(error="duration_ms must be a non-negative 32-bit signed integer"), 400
 
-    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    th = _token_hash(token)
     cmd_id: int | None = None
     with _get_engine().begin() as conn:
         res = conn.execute(
             update(commands)
             .where(
-                commands.c.token_hash == token_hash,
+                commands.c.token_hash == th,
                 commands.c.host == host,
-                commands.c.used_at.is_not(None),
+                commands.c.status == "consumed",
                 commands.c.exit_code.is_(None),
             )
-            .values(exit_code=exit_code, duration_ms=duration_ms)
+            .values(status="completed", exit_code=exit_code, duration_ms=duration_ms)
         )
         if res.rowcount == 1:
-            cmd_id = conn.execute(select(commands.c.id).where(commands.c.token_hash == token_hash)).scalar_one()
+            cmd_id = conn.execute(select(commands.c.id).where(commands.c.token_hash == th)).scalar_one()
 
     if cmd_id is None:
         return jsonify(error="token invalid, unconsumed, already completed, or host mismatch"), 403
