@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Consume a single-use elevated execution token, run argv, and report completion."""
+"""Consume a single-use elevated execution token, stage files, run argv, and report completion."""
 
+from functools import partial
 import http.client
 import json
+import os
+from pathlib import Path
+import pwd
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,7 +26,6 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,64}")
 CLEAN_ENV = {
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "LANG": "C.UTF-8",
-    "HOME": "/root",
 }
 
 
@@ -42,8 +48,8 @@ def _post_json(url: str, payload: dict[str, object], timeout: float) -> bytes:
         return response.read()
 
 
-def consume_token(broker_url: str, token: str, host: str, timeout: float) -> list[str]:
-    """Redeem token for host at broker_url and return validated argv."""
+def consume_token(broker_url: str, token: str, host: str, timeout: float) -> dict[str, Any]:
+    """Redeem token for host at broker_url and return the broker execution payload."""
     endpoint = f"{broker_url.rstrip('/')}/v1/consume"
     raw_body = _post_json(endpoint, {"token": token, "host": host}, timeout)
 
@@ -52,14 +58,78 @@ def consume_token(broker_url: str, token: str, host: str, timeout: float) -> lis
         raise ValueError("response body must be a JSON object")
 
     argv = data.get("argv")
-    if (
-        not isinstance(argv, list)
-        or not argv
-        or not all(isinstance(arg, str) for arg in argv)
-        or not argv[0]
-    ):
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv) or not argv[0]:
         raise ValueError("response 'argv' must be a non-empty list of strings")
-    return argv
+    if not isinstance(data.get("user"), str) or not data["user"]:
+        raise ValueError("response 'user' must be a non-empty string")
+    return data
+
+
+def _stage_files(tmpdir: Path, files: list[dict[str, str]], uid: int, gid: int, need_chown: bool) -> None:
+    os.chmod(tmpdir, 0o700)
+    if need_chown:
+        os.chown(tmpdir, uid, gid)
+    root = tmpdir.resolve()
+
+    for entry in files:
+        target = (tmpdir / entry["name"]).resolve()
+        if not target.is_relative_to(root) or target == root:
+            raise ValueError(f"invalid staged path: {entry['name']!r}")
+        cur = root
+        for part in target.parent.relative_to(root).parts:
+            cur = cur / part
+            cur.mkdir(mode=0o700, exist_ok=True)
+            if need_chown:
+                os.chown(cur, uid, gid)
+        target.write_text(entry["content"], encoding="utf-8")
+        os.chmod(target, 0o600)
+        if need_chown:
+            os.chown(target, uid, gid)
+
+
+def _run_payload(payload: dict[str, Any]) -> int:
+    tmpdir = Path(tempfile.mkdtemp(prefix="mpa-"))
+    try:
+        try:
+            pw = pwd.getpwnam(payload["user"])
+        except KeyError:
+            print(f"error: unknown target user: {payload['user']}", file=sys.stderr)
+            return 1
+
+        need_switch = pw.pw_uid != os.geteuid() or pw.pw_gid != os.getegid()
+        _stage_files(tmpdir, payload.get("files") or [], pw.pw_uid, pw.pw_gid, need_switch)
+
+        working_dir = payload.get("working_dir")
+        if working_dir is not None and not os.path.isdir(working_dir):
+            print(f"error: working directory does not exist: {working_dir}", file=sys.stderr)
+            return 1
+        run_cwd = working_dir or str(tmpdir)
+
+        tmpdir_str = str(tmpdir)
+        cmd_argv = [arg.replace("$TMPDIR", tmpdir_str) for arg in payload["argv"]]
+        env = {
+            **CLEAN_ENV,
+            "HOME": pw.pw_dir,
+            "USER": pw.pw_name,
+            "LOGNAME": pw.pw_name,
+            "TMPDIR": tmpdir_str,
+        }
+        id_kwargs: dict[str, Any] = {}
+        if need_switch:
+            id_kwargs = {
+                "user": pw.pw_uid,
+                "group": pw.pw_gid,
+                "extra_groups": os.getgrouplist(pw.pw_name, pw.pw_gid),
+            }
+
+        # Enforce directory permissions as the target user after UID/GID drop.
+        proc = subprocess.run(cmd_argv, env=env, preexec_fn=partial(os.chdir, run_cwd), check=False, **id_kwargs)
+        return proc.returncode if proc.returncode >= 0 else 128 + (-proc.returncode)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"error: exec failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def report_completion(
@@ -87,7 +157,7 @@ def report_completion(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Validate CLI token, consume from broker, run command, and report completion."""
+    """Validate CLI token, consume from broker, stage/run command, and report completion."""
     args = sys.argv if argv is None else argv
     if len(args) != 2 or not TOKEN_RE.fullmatch(args[1]):
         print("error: invalid or missing token", file=sys.stderr)
@@ -100,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        cmd_argv = consume_token(BROKER_URL, token, host, TIMEOUT_SECONDS)
+        payload = consume_token(BROKER_URL, token, host, TIMEOUT_SECONDS)
     except urllib.error.HTTPError as exc:
         code = exc.code
         exc.close()
@@ -111,13 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     start = time.monotonic()
-    try:
-        proc = subprocess.run(cmd_argv, env=dict(CLEAN_ENV), check=False)
-        exit_code = proc.returncode if proc.returncode >= 0 else 128 + (-proc.returncode)
-    except (OSError, ValueError) as exc:
-        print(f"error: exec failed: {exc}", file=sys.stderr)
-        exit_code = 1
-
+    exit_code = _run_payload(payload)
     duration_ms = max(0, int((time.monotonic() - start) * 1000))
     report_completion(BROKER_URL, token, host, exit_code, duration_ms, COMPLETE_TIMEOUT_SECONDS)
     return exit_code

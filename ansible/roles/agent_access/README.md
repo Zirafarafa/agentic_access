@@ -21,7 +21,7 @@ Configures restricted, read-only SSH execution for an agent user via OpenSSH `Fo
    - Matches incoming `SSH_ORIGINAL_COMMAND` against `ALLOWED_SUDO_PATTERNS` (`{ cmd, args? }` objects, exact match or bash ERE `args` regex) before entering `bwrap` and delegates matching entries via `/etc/sudoers.d/agent`.
 6. **Brokered Elevated Execution (`agent_access_mpa_enabled`)**:
    - When enabled, appends `/usr/local/sbin/exec-elevated-command` (`args: "[A-Za-z0-9_-]{32,64}"`) to the elevated dispatcher and `/etc/sudoers.d/agent`.
-   - `/usr/local/sbin/exec-elevated-command` redeems single-use tokens for the local short hostname via `<agent_access_mpa_url>/v1/consume`, runs the approved `argv` with a minimal environment (`PATH`, `LANG`, `HOME`), and posts completion status to `<agent_access_mpa_url>/v1/complete`.
+   - `/usr/local/sbin/exec-elevated-command` redeems single-use tokens for the local short hostname via `<agent_access_mpa_url>/v1/consume`, stages any attached text files into a temporary `$TMPDIR` owned by the target local user, replaces `$TMPDIR` in `argv`, runs the command as that user in the specified `working_dir` (failing cleanly if missing) or in `$TMPDIR` with a minimal environment (`PATH`, `LANG`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`), always deletes `$TMPDIR` afterwards, and posts completion status to `<agent_access_mpa_url>/v1/complete`.
    - When disabled, removes `/usr/local/sbin/exec-elevated-command` and omits its sudoers rule.
 
 ## Variables

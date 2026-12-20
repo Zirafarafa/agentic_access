@@ -1,6 +1,6 @@
 namespace: zirafarafa
 name: agentic
-version: 0.1.0
+version: 0.2.0
 readme: README.md
 authors:
   - Zirafarafa
@@ -11,3 +11,4 @@ dependencies:
   ansible.posix: ">=1.5.0"
 build_ignore:
   - "*.tar.gz"
+  - "tests"
