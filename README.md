@@ -95,6 +95,8 @@ Agents request elevated host execution (`(host, user, argv, reason)` with option
    agent_access_mpa_url: https://mpa.example.invalid
    ```
 
+> **Securing the endpoint:** `compose.yml` binds port `8080` over plain HTTP for local setup convenience, and target-host endpoints (`/v1/consume`, `/v1/complete`) authenticate solely via the single-use execution token and self-reported hostname. You are responsible for securing deployment: restrict `:8080` with host/network firewall rules, place the broker behind a TLS reverse proxy, set `SECRET_KEY` and `SESSION_COOKIE_SECURE=true`, and note that schema changes are not auto-migrated on existing databases (`init_db()` creates missing tables only).
+
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | `sqlite:////data/approvals.db` | SQLAlchemy URL (`sqlite:////...` or `mysql+pymysql://...`) |
