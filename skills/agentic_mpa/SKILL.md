@@ -28,7 +28,7 @@ Requires `AGENT_MPA_URL` and `AGENT_MPA_TOKEN` in the environment.
        -d '{"host":"<host>","user":"<target_user>","argv":["<cmd>","<arg>"],"reason":"<concise reason>"}' \
        "${AGENT_MPA_URL%/}/v1/requests"
    ```
-   Optional fields: `"working_dir": "/abs/path"` (must exist on the target host) and `"files": [{"name": "patch.diff", "content": "..."}]` (UTF-8 text only, no `\x00` bytes; `.diff` attachments render visually for review).
+   Optional fields: `"working_dir": "/abs/path"` (must exist on the target host) and `"files": [{"name": "patch.diff", "content": "..."}]` (UTF-8 text only, no `\x00` bytes; `.diff` attachments render visually for review). When updating larger existing files or configs, consider attaching a `.diff` file (to apply with `patch` or accompany a full `--file` payload) so reviewers can inspect the exact changes.
 2. **Notify, Poll, or Withdraw:** Share a direct link to the request detail page (`${AGENT_MPA_URL%/}/requests/<id>`) along with the request `id`, then poll status via `schedule` every `2m–3m` (never shell `sleep`; UI/listing endpoints are `admins`-only):
    ```bash
    printf 'header = "Authorization: Bearer %s"\n' "$AGENT_MPA_TOKEN" | \
