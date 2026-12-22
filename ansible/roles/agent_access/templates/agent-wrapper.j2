@@ -6,7 +6,7 @@ set -euo pipefail
 # Elevated Command Dispatcher
 ALLOWED_SUDO_PATTERNS=(
 {% for item in _agent_elevated_rules %}
-    '^sudo {{ item.cmd | regex_escape }}{{ (" " + item.args) if (item.args | default("")) else "" }}$'
+    '^sudo {{ item.cmd | regex_escape }}{{ (" (" + item.args + ")") if (item.args | default("")) else "" }}$'
 {% endfor %}
 )
 set -f

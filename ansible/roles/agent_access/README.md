@@ -32,7 +32,7 @@ Configures restricted, read-only SSH execution for an agent user via OpenSSH `Fo
 | `agent_access_user` | `agent` | Name of the restricted SSH user |
 | `agent_access_workspace` | `/home/agent/workspace` | Persistent read-write workspace directory |
 | `agent_access_ssh_key` | `""` | Public SSH key deployed to `authorized_keys` |
-| `agent_access_elevated_commands` | `[]` | List of `{ cmd, args? }` objects allowed via `sudo` (`args` is an optional bash ERE pattern; emits `<cmd> *` in sudoers) |
+| `agent_access_elevated_commands` | `[]` | List of `{ cmd, args? }` objects allowed via `sudo` (`args` is an optional bash ERE pattern, wrapped in a group so a top-level `\|` alternation stays anchored; emits `<cmd> *` in sudoers) |
 | `agent_access_mpa_enabled` | `false` | Enables `exec-elevated-command` installation, dispatcher rule, and sudoers entry |
 | `agent_access_mpa_url` | `""` | Base HTTP(S) URL of the `mpa` broker (required when `agent_access_mpa_enabled` is `true`) |
 | `agent_access_bubblewrap_package` | `bubblewrap` | OS package name for Bubblewrap |
