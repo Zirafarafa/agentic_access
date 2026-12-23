@@ -1,4 +1,12 @@
 # Managed by Ansible - role: agent_access
 {% for item in _agent_elevated_rules %}
-{{ agent_access_user }} ALL=(root) NOPASSWD: {{ item.cmd }}{{ ' *' if (item.args | default('')) else '' }}
+{% if item.args | default('') %}
+{% if agent_access_sudoers_legacy_wildcard | default(false) | bool %}
+{{ agent_access_user }} ALL=(root) NOPASSWD: {{ item.cmd }} *
+{% else %}
+{{ agent_access_user }} ALL=(root) NOPASSWD: {{ item.cmd }} ^({{ item.args | regex_replace('(?<!\\\\)#', '\\#') }})$
+{% endif %}
+{% else %}
+{{ agent_access_user }} ALL=(root) NOPASSWD: {{ item.cmd }}
+{% endif %}
 {% endfor %}
