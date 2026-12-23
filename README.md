@@ -9,7 +9,9 @@ Read-only SSH host confinement for AI agents via Bubblewrap (`bwrap`), paired wi
 | `broker/` | Flask + Gunicorn approval broker (`app.py`, `Dockerfile`, `tests/`) |
 | `compose.yml`, `.env.example` | Standalone Docker Compose stack using SQLite WAL at `/data/approvals.db` |
 | `ansible/` | `zirafarafa.agentic` Ansible Collection containing the `agent_access` role |
+| `docs/` | Architecture guides (`agent-containment.md`) |
 | `scripts/` | Standalone single-host provisioning scripts (`grant-agent-access.sh`, `grant-agent-root-access.sh`) |
+| `examples/agent-sandbox/` | Sample agent runtime Compose stack and Tier-1 `.env.example` |
 | `examples/scripts/` | Sample root-owned `/usr/local/sbin/agent/*` wrapper scripts |
 | `skills/` | Agent skills (`agentic_ssh`, `agentic_mpa`) |
 
@@ -114,7 +116,13 @@ python3 -m unittest discover -s broker/tests -v
 
 ---
 
-## 3. Agent Skills (`skills/`)
+## 3. Agent Container Containment (`docs/` and `examples/agent-sandbox/`)
+
+See [docs/agent-containment.md](docs/agent-containment.md) for how to contain the agent runtime container itself—isolating storage and sockets, exposing only read-only/scoped tokens in the container `env_file`, and keeping read-write/admin secrets hidden on target hosts behind `mpa` and root-owned wrapper scripts. A sample Compose service modeled on [antigravity-docker](https://github.com/nakermann1973/antigravity-docker) is in [examples/agent-sandbox/compose.yml](examples/agent-sandbox/compose.yml).
+
+---
+
+## 4. Agent Skills (`skills/`)
 
 Point your agent configuration's skills directory at `skills/` (`skills/agentic_ssh` and `skills/agentic_mpa`). When using `mpa`, export these environment variables in the agent runtime:
 

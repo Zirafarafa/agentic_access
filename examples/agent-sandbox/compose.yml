@@ -1,0 +1,53 @@
+# Sample hardened agent runtime modeled on:
+#   https://github.com/nakermann1973/antigravity-docker
+#   (forked from https://github.com/thimslugga/antigravity-docker)
+#
+# Substitute your own agent image as needed. Copy .env.example to .env before
+# starting; place ONLY read-only/scoped tokens and agent submission tokens in
+# .env (see ../../docs/agent-containment.md).
+#
+# Intentional omissions for containment:
+#   - No /var/run/docker.sock mount
+#   - No host /, /etc, operator $HOME, or host Git checkout bind mounts
+#   - Loopback-only UI port binding (front with a TLS reverse proxy if remote)
+#   - ENABLE_TERMINAL=false
+#
+# Note: antigravity-docker drops privileges via PUID/PGID and edits /etc/hosts
+# when BLOCK_TELEMETRY=true, so read_only: true, cap_drop: [ALL], and user:
+# are omitted here. Add them if using a minimal image that boots unprivileged
+# without modifying /etc/hosts.
+
+services:
+  agent:
+    image: jklinker/antigravity:latest
+    container_name: agent
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4400:4400"
+    extra_hosts:
+      # Needed only if connecting back to a bwrap-sandboxed SSH user on the host.
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=UTC
+      - PUID=1000
+      - PGID=1000
+      - RC_NAME=agent-sandbox
+      - AGY_PORT=4400
+      - BLOCK_TELEMETRY=true
+      - ENABLE_IDE=true
+      - ENABLE_TERMINAL=false
+      - HOST_SSH_USER=agent
+      - HOST_SSH_HOST=host.docker.internal
+      - HOST_SSH_PORT=22
+    volumes:
+      - agent_home:/home/developer
+      - agent_workspace:/workspace
+      # Optional startup hooks (read-only):
+      # - ./entrypoint.d:/etc/entrypoint.d:ro
+
+volumes:
+  agent_home:
+  agent_workspace:
