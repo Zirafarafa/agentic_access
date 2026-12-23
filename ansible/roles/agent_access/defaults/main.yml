@@ -4,6 +4,7 @@ agent_access_user: agent
 agent_access_workspace: /home/agent/workspace
 agent_access_ssh_key: ""
 agent_access_elevated_commands: []
+agent_access_sudoers_legacy_wildcard: false
 agent_access_mpa_enabled: false
 agent_access_mpa_url: ""
 

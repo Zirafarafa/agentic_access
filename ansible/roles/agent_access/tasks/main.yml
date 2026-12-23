@@ -151,6 +151,29 @@
     state: absent
   when: not (agent_access_mpa_enabled | bool)
 
+- name: Check installed sudo version for sudoers regex support
+  ansible.builtin.command: sudo --version
+  register: agent_access_sudo_version
+  changed_when: false
+  check_mode: false
+  when:
+    - not (agent_access_sudoers_legacy_wildcard | default(false) | bool)
+    - (_agent_elevated_rules | selectattr('args', 'defined') | selectattr('args') | list | length) > 0
+
+- name: Verify sudo supports anchored regex arguments (>= 1.9.10)
+  ansible.builtin.assert:
+    that:
+      - (_sudo_ver | length) > 0
+      - _sudo_ver is version('1.9.10', '>=')
+    fail_msg: >-
+      sudoers regex matching requires sudo >= 1.9.10 (detected: '{{ _sudo_ver if (_sudo_ver | length) > 0 else "unknown" }}').
+      Upgrade sudo or explicitly set agent_access_sudoers_legacy_wildcard: true on this host.
+  vars:
+    _sudo_ver: "{{ ((agent_access_sudo_version.stdout_lines | first | default('')) | regex_search('([0-9]+\\.[0-9]+\\.[0-9]+)')) | default('', true) }}"
+  when:
+    - not (agent_access_sudoers_legacy_wildcard | default(false) | bool)
+    - (_agent_elevated_rules | selectattr('args', 'defined') | selectattr('args') | list | length) > 0
+
 - name: Configure sudoers for allowed dispatcher commands
   ansible.builtin.template:
     src: sudoers-agent.j2
